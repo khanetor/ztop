@@ -1,7 +1,11 @@
 #include <CoreFoundation/CFNumber.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <net/if.h>
+#include <net/route.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mount.h>
 #include <sys/sysctl.h>
 
@@ -59,6 +63,35 @@ int ztop_gpu(void) {
     }
     IOObjectRelease(devices);
     return busiest;
+}
+
+int ztop_network(uint64_t bytes[2]) {
+    int mib[] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
+    size_t size = 0;
+    if (sysctl(mib, 6, NULL, &size, NULL, 0) != 0 || size == 0) return 0;
+    uint8_t *buffer = malloc(size);
+    if (!buffer) return 0;
+    int ok = sysctl(mib, 6, buffer, &size, NULL, 0) == 0;
+    bytes[0] = bytes[1] = 0;
+    for (size_t offset = 0; ok && offset < size;) {
+        uint16_t length;
+        const uint8_t *msg = buffer + offset;
+        if (size - offset < 4) { ok = 0; break; }
+        memcpy(&length, msg, sizeof(length));
+        if (length < 4 || length > size - offset) { ok = 0; break; }
+        if (msg[2] == RTM_VERSION && msg[3] == RTM_IFINFO2 && length >= sizeof(struct if_msghdr2)) {
+            struct if_msghdr2 iface;
+            memcpy(&iface, msg, sizeof(iface));
+            if (!(iface.ifm_flags & IFF_LOOPBACK)) {
+                // shortcut: VPN traffic can count twice, split the totals by interface when adding a network view.
+                bytes[0] += iface.ifm_data.ifi_ibytes;
+                bytes[1] += iface.ifm_data.ifi_obytes;
+            }
+        }
+        offset += length;
+    }
+    free(buffer);
+    return ok;
 }
 
 int ztop_disk(uint64_t *used, uint64_t *total) {

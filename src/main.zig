@@ -43,7 +43,7 @@ const Dashboard = struct {
         const self: *Dashboard = @ptrCast(@alignCast(ptr));
         switch (evt) {
             .init, .tick => {
-                self.stats.sample();
+                self.stats.sample(ctx.now());
                 self.cpu.push(self.stats.cpu);
                 self.gpu.push(self.stats.gpu);
                 self.ram.push(if (self.stats.memory) |mem| mem.percent() else null);
@@ -85,18 +85,23 @@ const Dashboard = struct {
         if (win.height == 0) return surface;
         line(win, 0, 0, " ZTOP  /  SYSTEM MONITOR", accent);
         if (win.height > 1) line(win, 0, win.height - 1, " q Quit   j/k Scroll   c CPU   m RAM   p PID", muted);
-        if (win.height < 7) return surface;
-
-        try metricLine(win, ctx.arena, 2, "CPU", self.stats.cpu, null, &self.cpu);
-        try metricLine(win, ctx.arena, 3, "RAM", null, self.stats.memory, &self.ram);
-        try metricLine(win, ctx.arena, 4, "GPU", self.stats.gpu, null, &self.gpu);
-        try metricLine(win, ctx.arena, 5, "Disk", null, self.stats.disk, null);
-        if (win.height < 11) return surface;
+        if (win.height > 3) try metricLine(win, ctx.arena, 2, "CPU", self.stats.cpu, null, &self.cpu);
+        if (win.height > 4) try metricLine(win, ctx.arena, 3, "RAM", null, self.stats.memory, &self.ram);
+        if (win.height > 5) try metricLine(win, ctx.arena, 4, "GPU", self.stats.gpu, null, &self.gpu);
+        if (win.height > 6) try metricLine(win, ctx.arena, 5, "Disk", null, self.stats.disk, null);
+        if (win.height > 7) {
+            line(win, 1, 6, "Net", accent);
+            const net = if (self.stats.net) |rate| try std.fmt.allocPrint(ctx.arena, "RX {Bi:.1}/s   TX {Bi:.1}/s", .{ rate[0], rate[1] }) else "--";
+            line(win, 8, 6, net, .{});
+        }
+        const process_start = 10;
+        if (win.height <= process_start + 1) return surface;
 
         const items = self.process_list orelse {
-            line(win, 1, 7, "Processes unavailable", muted);
+            line(win, 1, process_start - 2, "Processes unavailable", muted);
             return surface;
         };
+        const visible = @min(win.height - process_start - 1, items.len - self.offset);
         const title = try std.fmt.allocPrint(ctx.arena, "PROCESSES  /  {s}  /  {d}–{d} of {d}", .{
             switch (self.order) {
                 .cpu => "CPU",
@@ -104,12 +109,12 @@ const Dashboard = struct {
                 .pid => "PID",
             },
             self.offset + 1,
-            @min(self.offset + win.height - 10, items.len),
+            self.offset + visible,
             items.len,
         });
-        line(win, 1, 7, title, accent);
-        line(win, 1, 8, "     PID    CPU%     RAM MiB   COMMAND", muted);
-        for (items[self.offset..][0..@min(win.height - 10, items.len - self.offset)], 9..) |item, row| {
+        line(win, 1, process_start - 2, title, accent);
+        line(win, 1, process_start - 1, "     PID    CPU%     RAM MiB   COMMAND", muted);
+        for (items[self.offset..][0..visible], process_start..) |item, row| {
             const record = try std.fmt.allocPrint(ctx.arena, "{d:>8} {d:>7.1} {d:>11.1}   {s}", .{
                 item.pid, item.cpu, @as(f64, @floatFromInt(item.rss)) / 1024, item.name,
             });
