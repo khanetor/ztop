@@ -36,6 +36,23 @@ screen_has 'Enlarge for graphs'
 screen_has 'GPU:'
 session resize-window -t smoke -x 120 -y 34
 screen_has '┌ Memory'
+session send-keys -t smoke /
+session send-keys -t smoke -l LAUNCHD
+screen_has '> LAUNCHD'
+screen_has '│1       launchd '
+session send-keys -t smoke -l q
+screen_has 'No matching processes'
+session send-keys -t smoke BSpace Enter
+screen_has '│1       launchd '
+session send-keys -t smoke Escape
+for _ in $(seq 1 20); do
+    session capture-pane -pt smoke | grep -Fq '> LAUNCHD' || break
+    sleep .15
+done
+if session capture-pane -pt smoke | grep -Fq '> LAUNCHD'; then
+    printf 'Esc did not clear the search.\n' >&2
+    exit 1
+fi
 session send-keys -t smoke C-c
 for _ in $(seq 1 20); do
     session has-session -t smoke 2>/dev/null || break

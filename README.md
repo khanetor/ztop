@@ -10,6 +10,7 @@ The default dashboard puts per-core CPU history across the top, memory, GPU/Neur
 
 - `Tab` / `Shift-Tab` or click a panel to focus it. `e` expands it; `Esc` restores the dashboard.
 - Use `j` / `k`, the arrow keys, or the mouse wheel in a table. The process table starts focused; `c`, `m`, `n`, and `p` sort by CPU, memory, name, and PID. You can also click a column header to sort.
+- `/` searches processes by name, ignoring case. The list filters as you type. `Enter` or `Esc` closes the search and keeps the filter, which stays visible under the list; `Esc` again clears it, and `Ctrl-U` clears it while typing.
 - Colors follow the terminal's background: dark for night mode, light for day. They switch live in terminals that report theme changes. Force one with `ztop --theme dark` or `ztop --theme light`.
 - `q` or `Ctrl-C` quits. Sends no signals to other processes.
 

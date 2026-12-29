@@ -39,7 +39,7 @@ const usage =
     \\
     \\  --theme  Colors for a dark or light terminal. The default, auto, follows the terminal's background.
     \\
-    \\Tab: select panel   e/Esc: expand/restore   q: quit
+    \\Tab: select panel   e/Esc: expand/restore   /: search processes by name   q: quit
     \\
 ;
 
@@ -136,6 +136,9 @@ const Dashboard = struct {
     temps: Table = .{ .columns = temp_columns, .sort = 0 },
     disks: Table = .{ .columns = disk_columns, .sort = 0 },
     procs: Table = .{ .columns = proc_columns, .sort = 2, .descending = true },
+    searching: bool = false,
+    query_buffer: [64]u8 = undefined,
+    query_len: usize = 0,
 
     fn widget(self: *Dashboard) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
@@ -171,7 +174,48 @@ const Dashboard = struct {
         self.cpus.setRows(self.cpu_rows[0..count]);
         self.temps.setRows(snapshot.temps);
         self.disks.setRows(snapshot.disks);
-        self.procs.setRows(snapshot.processes orelse &.{});
+        self.filterProcesses();
+    }
+
+    /// Moves the processes that match the search to the front and shows only those.
+    fn filterProcesses(self: *Dashboard) void {
+        const snapshot = self.snapshot orelse return;
+        const all: []table.Row = snapshot.processes orelse &.{};
+        var found: usize = 0;
+        for (all) |*row| {
+            if (std.ascii.findIgnoreCase(row.*[1].text, self.query_buffer[0..self.query_len]) == null) continue;
+            const match = row.*;
+            row.* = all[found];
+            all[found] = match;
+            found += 1;
+        }
+        self.procs.setRows(all[0..found]);
+    }
+
+    fn setQueryLen(self: *Dashboard, len: usize) void {
+        self.query_len = len;
+        self.procs.selected = 0;
+        self.filterProcesses();
+    }
+
+    /// Returns false for keys that keep their usual meaning while typing a search.
+    fn searchKey(self: *Dashboard, key: vaxis.Key) bool {
+        if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.escape, .{})) {
+            self.searching = false;
+        } else if (key.matches(vaxis.Key.backspace, .{})) {
+            var len = self.query_len -| 1;
+            while (len > 0 and self.query_buffer[len] & 0xc0 == 0x80) len -= 1;
+            self.setQueryLen(len);
+        } else if (key.matches('u', .{ .ctrl = true })) {
+            self.setQueryLen(0);
+        } else {
+            const typed = key.text orelse return false;
+            if (key.mods.ctrl or key.mods.alt or key.mods.super or typed.len == 0 or std.ascii.isControl(typed[0])) return false;
+            if (typed.len > self.query_buffer.len - self.query_len) return true;
+            @memcpy(self.query_buffer[self.query_len..][0..typed.len], typed);
+            self.setQueryLen(self.query_len + typed.len);
+        }
+        return true;
     }
 
     fn event(ptr: *anyopaque, ctx: *vxfw.EventContext, evt: vxfw.Event) !void {
@@ -199,14 +243,22 @@ const Dashboard = struct {
                 try ctx.tick(100, self.widget());
             },
             .key_press => |key| {
-                if (key.matchesAny(&.{ 'q', 'Q' }, .{}) or key.matches('c', .{ .ctrl = true })) {
+                if (key.matches('c', .{ .ctrl = true })) {
                     ctx.quit = true;
+                } else if (self.searching and self.searchKey(key)) {
+                    // The search used the key.
+                } else if (key.matchesAny(&.{ 'q', 'Q' }, .{})) {
+                    ctx.quit = true;
+                } else if (key.matches('/', .{})) {
+                    self.focus = .processes;
+                    self.searching = true;
                 } else if (key.matches(vaxis.Key.tab, .{}) or key.matches(vaxis.Key.tab, .{ .shift = true })) {
+                    self.searching = false;
                     self.focus = panels[(@backingInt(self.focus) + @as(usize, if (key.mods.shift) panels.len - 1 else 1)) % panels.len];
                 } else if (key.matches('e', .{})) {
                     self.expanded = !self.expanded;
                 } else if (key.matches(vaxis.Key.escape, .{})) {
-                    self.expanded = false;
+                    if (self.focus == .processes and self.query_len > 0) self.setQueryLen(0) else self.expanded = false;
                 } else if (self.activeTable()) |t| {
                     if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) t.move(1) else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) t.move(-1) else if (key.matches(vaxis.Key.page_down, .{})) t.move(@intCast(t.visible)) else if (key.matches(vaxis.Key.page_up, .{})) t.move(-@as(isize, @intCast(t.visible))) else if (!t.sortKey(key)) return;
                 } else return;
@@ -217,6 +269,7 @@ const Dashboard = struct {
                 for (self.rects, panels) |rect, panel| {
                     if (!rect.contains(mouse.col, mouse.row)) continue;
                     self.focus = panel;
+                    self.searching = self.searching and panel == .processes;
                     if (self.activeTable()) |t| switch (mouse.button) {
                         .left => t.click(mouse.col, mouse.row),
                         .wheel_up => t.move(-3),
@@ -312,7 +365,17 @@ const Dashboard = struct {
             },
             .temperatures => if (snapshot.temps.len == 0) table.text(win, 0, 0, win.width, "No temperature sensors", dim) else try self.temps.draw(win, arena, palette, focused, &.{}),
             .disks => if (snapshot.disks.len == 0) table.text(win, 0, 0, win.width, "No local disks", dim) else try self.disks.draw(win, arena, palette, focused, &.{}),
-            .processes => if (snapshot.processes == null) table.text(win, 0, 0, win.width, "Process list unavailable", dim) else try self.procs.draw(win, arena, palette, focused, &.{}),
+            .processes => if (snapshot.processes == null) table.text(win, 0, 0, win.width, "Process list unavailable", dim) else {
+                const search = self.searching or self.query_len > 0;
+                const list = win.child(.{ .height = win.height -| @intFromBool(search) });
+                try self.procs.draw(list, arena, palette, focused, &.{});
+                if (!search) return;
+                if (self.procs.rows.len == 0) table.text(list, 0, 1, list.width, "No matching processes", dim);
+                const prompt = try std.fmt.allocPrint(arena, "> {s}", .{self.query_buffer[0..self.query_len]});
+                const row = win.height - 1;
+                table.text(win, 0, row, win.width -| 1, prompt, .{ .fg = palette.highlight });
+                if (self.searching) win.writeCell(@min(win.gwidth(prompt), win.width - 1), row, .{ .style = .{ .bg = palette.highlight } });
+            },
         }
     }
 
@@ -399,6 +462,39 @@ test "an explicit theme overrides the detected background" {
     try std.testing.expectEqual(&Theme.light, dashboard.theme());
     dashboard.mode = .dark;
     try std.testing.expectEqual(&Theme.dark, dashboard.theme());
+}
+
+test "searching filters processes by name while typing" {
+    const names = [_][]const u8{ "Google Chrome", "launchd", "Café", "chrome_crashpad" };
+    var values: [names.len][3]Value = undefined;
+    var rows: [names.len]table.Row = undefined;
+    for (names, &values, &rows, 1..) |name, *value, *row, pid| {
+        value.* = .{ .{ .int = pid }, .{ .text = name }, .{ .percent = 0 } };
+        row.* = value;
+    }
+    var snapshot: metrics.Snapshot = .{ .arena = undefined, .sample = .{ .time = .{ .nanoseconds = 0 } }, .processes = &rows };
+    var dashboard: Dashboard = .{ .sampler = undefined, .snapshot = &snapshot, .searching = true };
+    dashboard.procs.selected = 3;
+
+    for ("CHROME") |*c| try std.testing.expect(dashboard.searchKey(.{ .codepoint = c.*, .text = c[0..1] }));
+    try std.testing.expectEqual(2, dashboard.procs.rows.len);
+    try std.testing.expectEqual(0, dashboard.procs.selected);
+    try std.testing.expectEqualStrings("Google Chrome", dashboard.procs.rows[0][1].text);
+    try std.testing.expectEqualStrings("chrome_crashpad", dashboard.procs.rows[1][1].text);
+
+    try std.testing.expect(dashboard.searchKey(.{ .codepoint = 'u', .mods = .{ .ctrl = true } }));
+    try std.testing.expectEqual(names.len, dashboard.procs.rows.len);
+
+    try std.testing.expect(dashboard.searchKey(.{ .codepoint = 'é', .text = "é" }));
+    try std.testing.expectEqual(1, dashboard.procs.rows.len);
+    try std.testing.expect(dashboard.searchKey(.{ .codepoint = vaxis.Key.backspace }));
+    try std.testing.expectEqual(0, dashboard.query_len);
+
+    for (0..100) |_| try std.testing.expect(dashboard.searchKey(.{ .codepoint = 'q', .text = "q" }));
+    try std.testing.expectEqual(0, dashboard.procs.rows.len);
+    try std.testing.expect(dashboard.searching);
+    try std.testing.expect(dashboard.searchKey(.{ .codepoint = vaxis.Key.enter }));
+    try std.testing.expect(!dashboard.searching and dashboard.query_len == 64);
 }
 
 test {
