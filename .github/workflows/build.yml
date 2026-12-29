@@ -15,8 +15,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # GitHub has few Macs, so a release that is pushed together with main only builds once, for its tag.
+  duplicate:
+    name: Check for a release build of the same commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      found: ${{ steps.tag.outputs.found }}
+    steps:
+      - id: tag
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          tags=$(git ls-remote --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")
+          if grep -q "^$GITHUB_SHA.*refs/tags/v" <<< "$tags"; then echo found=true >> "$GITHUB_OUTPUT"; fi
+
   build:
     name: ${{ matrix.name }}
+    needs: duplicate
+    if: needs.duplicate.outputs.found != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
