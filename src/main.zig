@@ -434,7 +434,7 @@ fn bitRate(arena: std.mem.Allocator, bits: f64) ![]const u8 {
 
 fn netLabel(arena: std.mem.Allocator, name: []const u8, rate: ?f64, total: u64) ![]const u8 {
     const speed = if (rate) |bits| try bitRate(arena, bits) else "N/A";
-    return std.fmt.allocPrint(arena, "{s}: {s}   All: {B:.1}", .{ name, speed, total });
+    return std.fmt.allocPrint(arena, "{s}: {s}   All: {s}", .{ name, speed, try table.formatBytes(arena, total) });
 }
 
 test "every dashboard cell belongs to one panel at minimum size" {

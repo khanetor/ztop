@@ -32,13 +32,23 @@ pub const Value = union(enum) {
             .none => "N/A",
             .text => |x| x,
             .int => |x| std.fmt.allocPrint(arena, "{d}", .{x}),
-            .bytes => |x| std.fmt.allocPrint(arena, "{B:.1}", .{x}),
-            .rate => |x| std.fmt.allocPrint(arena, "{B:.1}/s", .{x}),
+            .bytes => |x| formatBytes(arena, x),
+            .rate => |x| std.fmt.allocPrint(arena, "{s}/s", .{try formatBytes(arena, x)}),
             .percent => |x| std.fmt.allocPrint(arena, "{d:.1}%", .{x}),
             .celsius => |x| std.fmt.allocPrint(arena, "{d:.0}°C", .{x}),
         };
     }
 };
+
+/// std's `{B}` changes unit from 512 up, which turns 90GB into "0.1TB".
+pub fn formatBytes(arena: std.mem.Allocator, value: u64) ![]const u8 {
+    if (value < 1000) return std.fmt.allocPrint(arena, "{d}B", .{value});
+    const units = "KMGTPE";
+    var scaled = @as(f64, @floatFromInt(value)) / 1000;
+    var unit: usize = 0;
+    while (scaled >= 999.95) : (unit += 1) scaled /= 1000;
+    return std.fmt.allocPrint(arena, "{d:.1}{c}B", .{ scaled, units[unit] });
+}
 
 pub const Row = []const Value;
 
@@ -211,4 +221,11 @@ test "selection stays inside the rows" {
     try std.testing.expectEqual(2, table.selected);
     table.setRows(rows[0..1]);
     try std.testing.expectEqual(0, table.selected);
+}
+
+test "byte sizes keep three digits before moving to the next unit" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u64{ 0, 999, 1000, 499_000_000, 89_900_000_000, 387_100_000_000, 999_960_000, std.math.maxInt(u64) }, [_][]const u8{ "0B", "999B", "1.0KB", "499.0MB", "89.9GB", "387.1GB", "1.0GB", "18.4EB" }) |value, expected|
+        try std.testing.expectEqualStrings(expected, try formatBytes(arena.allocator(), value));
 }
