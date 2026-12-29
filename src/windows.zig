@@ -57,13 +57,13 @@ pub fn memory(_: Io) Io.Cancelable!?platform.Capacity {
 
 pub fn swap(_: Io) Io.Cancelable!?platform.Capacity {
     const page_file_class = 18;
-    var buffer: [8 * 1024]u8 align(@alignOf(c.SYSTEM_PAGEFILE_INFORMATION)) = undefined;
+    var buffer: [8 * 1024]u8 align(8) = undefined;
     var size: c.ULONG = 0;
     if (c.NtQuerySystemInformation(page_file_class, &buffer, buffer.len, &size) != 0) return null;
     var result: platform.Capacity = .{};
     var at: usize = 0;
     while (at + @sizeOf(c.SYSTEM_PAGEFILE_INFORMATION) <= size) {
-        const file: *const c.SYSTEM_PAGEFILE_INFORMATION = @ptrCast(@alignCast(&buffer[at]));
+        const file: *align(1) const c.SYSTEM_PAGEFILE_INFORMATION = @ptrCast(&buffer[at]);
         result.used += @as(u64, file.TotalUsed) * std.heap.pageSize();
         result.total += @as(u64, file.CurrentSize) * std.heap.pageSize();
         if (file.NextEntryOffset == 0) break;

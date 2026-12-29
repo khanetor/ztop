@@ -59,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
     defer vx.deinit(gpa, writer);
     var sampler: metrics.Sampler = .init(gpa, init.io);
     defer sampler.deinit();
-    var dashboard: Dashboard = try .init(gpa, &sampler, mode);
+    var dashboard: Dashboard = .init(gpa, &sampler, mode, try .init(gpa));
     defer dashboard.deinit();
     var frame: std.heap.ArenaAllocator = .init(gpa);
     defer frame.deinit();
@@ -313,7 +313,7 @@ const Dashboard = struct {
     snapshot: ?*metrics.Snapshot = null,
     history: chart.History,
     /// What arrives while the screen is frozen, so that it can't push out what the graphs show.
-    recorded: chart.History,
+    recorded: chart.History = .{},
     frozen: bool = false,
     /// The last snapshot failed, so the screen shows older values.
     stale: bool = false,
@@ -352,10 +352,8 @@ const Dashboard = struct {
     redraw: bool = true,
     quit: bool = false,
 
-    fn init(gpa: std.mem.Allocator, sampler: *metrics.Sampler, mode: Theme.Mode) !Dashboard {
-        const history: chart.History = try .init(gpa);
-        errdefer history.deinit(gpa);
-        return .{ .gpa = gpa, .sampler = sampler, .mode = mode, .history = history, .recorded = try .init(gpa), .proc_arena = .init(gpa), .overlay_arena = .init(gpa) };
+    fn init(gpa: std.mem.Allocator, sampler: *metrics.Sampler, mode: Theme.Mode, history: chart.History) Dashboard {
+        return .{ .gpa = gpa, .sampler = sampler, .mode = mode, .history = history, .proc_arena = .init(gpa), .overlay_arena = .init(gpa) };
     }
 
     fn deinit(self: *Dashboard) void {
@@ -558,6 +556,7 @@ const Dashboard = struct {
         } else if (key.matches(Key.escape, .{})) {
             if (self.focus == .processes and self.query_len > 0) try self.setQueryLen(0) else self.expanded = false;
         } else if (key.matches('f', .{})) {
+            if (self.recorded.samples.len == 0) self.recorded = try .init(self.gpa);
             self.frozen = !self.frozen;
         } else if (self.focus == .processes and try self.pressProcesses(key, pending)) {} else if (self.tab(self.focus) != null and (key.matchesAny(&.{ 'h', Key.left }, .{}) or key.matchesAny(&.{ 'l', Key.right }, .{}))) {
             self.tab(self.focus).?.* = if (key.matchesAny(&.{ 'h', Key.left }, .{})) .list else .graph;
@@ -1077,7 +1076,7 @@ const TestDashboard = struct {
     fn init(self: *TestDashboard) !void {
         const gpa = std.testing.allocator;
         self.sampler = .init(gpa, std.testing.io);
-        self.dashboard = try .init(gpa, &self.sampler, .auto);
+        self.dashboard = .init(gpa, &self.sampler, .auto, try .init(gpa));
         const snapshot = try gpa.create(metrics.Snapshot);
         snapshot.* = .{ .arena = .init(gpa), .sample = .{ .time = .{ .nanoseconds = 0 }, .avg = 50, .rx = 1000 }, .core_count = 4, .ram = .{ .used = 1, .total = 2 } };
         errdefer snapshot.destroy();

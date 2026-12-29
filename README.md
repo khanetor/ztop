@@ -73,7 +73,7 @@ sh tests/tmux-smoke.sh                # drives ztop in a real terminal, needs tm
 GitHub Actions builds and tests every push to `main`, pull request and release on all three systems. To publish a release, set the version in `build.zig.zon`, commit, then push a tag with the same number:
 
 ```sh
-git tag -m 'ztop 0.2.1' v0.2.1
+git tag -m 'ztop 0.2.2' v0.2.2
 git push --follow-tags
 ```
 
