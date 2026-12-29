@@ -1,67 +1,116 @@
 const std = @import("std");
-const Io = std.Io;
+const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
+const metrics = @import("metrics.zig");
 
-const ztop = @import("ztop");
+pub const std_options: std.Options = .{ .log_level = .warn };
 
 pub fn main(init: std.process.Init) !void {
-    std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 1) {
+        if (args.len != 2 or (!std.mem.eql(u8, args[1], "--help") and !std.mem.eql(u8, args[1], "-h")))
+            return error.InvalidArgument;
+        try std.Io.File.stdout().writeStreamingAll(init.io, "Usage: ztop\nLive system monitor. Press q or Ctrl-C to quit.\n");
+        return;
+    }
+    var buffer: [4096]u8 = undefined;
+    var app = try vxfw.App.init(init.io, init.gpa, init.environ_map, &buffer);
+    defer app.deinit();
+    var dashboard: Dashboard = .{};
+    try app.run(dashboard.widget(), .{ .framerate = 30 });
+}
 
-    const arena: std.mem.Allocator = init.arena.allocator();
+const accent: vaxis.Cell.Style = .{ .fg = .{ .index = 6 }, .bold = true };
+const muted: vaxis.Cell.Style = .{ .dim = true };
 
-    const args = try init.minimal.args.toSlice(arena);
-    for (args) |arg| {
-        std.log.info("arg: {s}", .{arg});
+const Dashboard = struct {
+    stats: metrics.Metrics = .{},
+    cpu: History = .{},
+    ram: History = .{},
+
+    fn widget(self: *Dashboard) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
     }
 
-    const io = init.io;
+    fn event(ptr: *anyopaque, ctx: *vxfw.EventContext, evt: vxfw.Event) !void {
+        const self: *Dashboard = @ptrCast(@alignCast(ptr));
+        switch (evt) {
+            .init, .tick => {
+                self.stats.sample();
+                self.cpu.push(self.stats.cpu);
+                self.ram.push(if (self.stats.memory) |mem| mem.percent() else null);
+                try ctx.tick(1000, self.widget());
+                ctx.consumeAndRedraw();
+            },
+            .key_press => |key| {
+                if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) ctx.quit = true;
+            },
+            else => {},
+        }
+    }
 
-    var stdout_buffer: [1024]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
+    fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *Dashboard = @ptrCast(@alignCast(ptr));
+        const surface = try vxfw.Surface.init(ctx.arena, self.widget(), ctx.max.size());
+        var screen: vaxis.Screen = undefined;
+        const win = surface.window(ctx, &screen);
+        if (win.height == 0) return surface;
+        line(win, 0, 0, " ZTOP  /  SYSTEM MONITOR", accent);
+        if (win.height > 1) line(win, 0, win.height - 1, " q  Quit", muted);
+        if (win.height < 7) return surface;
 
-    try ztop.printAnotherMessage(stdout_writer);
+        try metricLine(win, ctx.arena, 2, "CPU", self.stats.cpu, null, &self.cpu);
+        try metricLine(win, ctx.arena, 3, "RAM", null, self.stats.memory, &self.ram);
+        try metricLine(win, ctx.arena, 4, "Disk", null, self.stats.disk, null);
+        return surface;
+    }
+};
 
-    try stdout_writer.flush();
+fn line(win: vaxis.Window, col: u16, row: u16, text: []const u8, style: vaxis.Cell.Style) void {
+    if (col >= win.width) return;
+    _ = win.printSegment(.{ .text = text, .style = style }, .{ .col_offset = col, .row_offset = row, .wrap = .none });
 }
 
-test "libvaxis is available" {
-    try std.testing.expectEqual(@as(?u21, 'q'), (@import("vaxis").Key{ .codepoint = 'q' }).codepoint);
-}
-
-test "simple test" {
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(i32) = .empty;
-    defer list.deinit(gpa);
-    try list.append(gpa, 42);
-    try std.testing.expectEqual(@as(i32, 42), list.pop());
-}
-
-test "fuzz example" {
-    try std.testing.fuzz({}, testOne, .{});
-}
-
-fn testOne(context: void, smith: *std.testing.Smith) !void {
-    _ = context;
-
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
-    while (!smith.eos()) switch (smith.value(enum { add_data, dup_data })) {
-        .add_data => {
-            const slice = try list.addManyAsSlice(gpa, smith.value(u4));
-            smith.bytes(slice);
-        },
-        .dup_data => {
-            if (list.items.len == 0) continue;
-            if (list.items.len > std.math.maxInt(u32)) return error.SkipZigTest;
-            const len = smith.valueRangeAtMost(u32, 1, @min(32, list.items.len));
-            const off = smith.valueRangeAtMost(u32, 0, @intCast(list.items.len - len));
-            try list.appendSlice(gpa, list.items[off..][0..len]);
-            try std.testing.expectEqualSlices(
-                u8,
-                list.items[off..][0..len],
-                list.items[list.items.len - len ..],
-            );
-        },
+fn metricLine(win: vaxis.Window, arena: std.mem.Allocator, row: u16, label: []const u8, load: ?u8, cap: ?metrics.Capacity, history: ?*const History) !void {
+    line(win, 1, row, label, accent);
+    const value = if (cap) |c| try std.fmt.allocPrint(arena, "{d}%   {Bi:.1} / {Bi:.1}", .{ c.percent(), c.used, c.total }) else if (load) |p| try std.fmt.allocPrint(arena, "{d}%", .{p}) else "--";
+    line(win, 8, row, value, .{});
+    if (history) |h| if (win.width > 40) {
+        try h.draw(win, arena, 40, row);
     };
+}
+
+const History = struct {
+    values: [60]?u8 = @splat(null),
+    next: usize = 0,
+
+    fn push(self: *History, value: ?u8) void {
+        self.values[self.next] = value;
+        self.next = (self.next + 1) % self.values.len;
+    }
+
+    fn draw(self: *const History, win: vaxis.Window, arena: std.mem.Allocator, col: u16, row: u16) !void {
+        const blocks = [_][]const u8{ "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
+        const count = @min(win.width - col, self.values.len);
+        const buf = try arena.alloc(u8, @as(usize, count) * 3);
+        var len: usize = 0;
+        for (self.values.len - count..self.values.len) |i| {
+            const glyph = if (self.values[(self.next + i) % self.values.len]) |p| blocks[@as(usize, p) * 7 / 100] else " ";
+            @memcpy(buf[len..][0..glyph.len], glyph);
+            len += glyph.len;
+        }
+        line(win, col, row, buf[0..len], accent);
+    }
+};
+
+test {
+    _ = metrics;
+}
+
+test "history wraps at one minute" {
+    var history: History = .{};
+    for (0..61) |i| history.push(@intCast(i));
+    try std.testing.expectEqual(@as(usize, 1), history.next);
+    try std.testing.expectEqual(@as(?u8, 60), history.values[0]);
+    try std.testing.expectEqual(@as(?u8, 1), history.values[history.next]);
 }
