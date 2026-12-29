@@ -1,0 +1,54 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # A baseline CPU keeps the programs working on older machines than the one that builds them.
+          - { name: macos-arm64, os: macos-latest, target: native }
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-linux-musl }
+          - { name: windows-x86_64, os: windows-latest, target: x86_64-windows-gnu }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - run: zig fmt --check build.zig build.zig.zon src
+      - run: zig build test --summary all -Dtarget=${{ matrix.target }} -Dcpu=baseline
+      - run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dcpu=baseline
+      - name: Drive ztop in a terminal
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install --quiet tmux; else sudo apt-get install -qy tmux; fi
+          ZTOP=zig-out/bin/ztop sh tests/tmux-smoke.sh
+      - name: Check that ztop starts
+        if: runner.os == 'Windows'
+        run: zig-out/bin/ztop.exe --help
+      # A tar file keeps the program executable, which a plain upload doesn't.
+      - run: tar -czf ztop-${{ matrix.name }}.tar.gz -C zig-out/bin ztop${{ runner.os == 'Windows' && '.exe' || '' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: ztop-${{ matrix.name }}.tar.gz
+          archive: false
+          if-no-files-found: error
