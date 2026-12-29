@@ -3,6 +3,7 @@ name: Build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -23,7 +24,7 @@ jobs:
       matrix:
         include:
           # A baseline CPU keeps the programs working on older machines than the one that builds them.
-          - { name: macos-arm64, os: macos-latest, target: native }
+          - { name: macos-arm64, os: macos-latest, target: aarch64-macos.13.0 }
           - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-linux-musl }
           - { name: windows-x86_64, os: windows-latest, target: x86_64-windows-gnu }
     defaults:
@@ -52,3 +53,27 @@ jobs:
           path: ztop-${{ matrix.name }}.tar.gz
           archive: false
           if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --verify-tag --title "ztop ${GITHUB_REF_NAME#v}" --generate-notes --notes "$NOTES"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTES: |
+            Download the file for your system, unpack it and run `ztop`.
+
+            - **macOS:** Apple silicon, macOS 13 or later. The program isn't notarized, so run `xattr -d com.apple.quarantine ztop` once.
+            - **Linux:** x86-64, any distribution.
+            - **Windows:** x86-64. GPU use and temperatures aren't available.

@@ -4,6 +4,12 @@ A [bottom](https://github.com/ClementTsang/bottom)-inspired system monitor for t
 
 It shows CPU use per core, memory, GPU, temperatures, disks, network, battery and processes, and Apple's Neural Engine on a Mac. Use a terminal of at least 64 columns by 20 rows for all panels.
 
+## Install
+
+Download the file for your system from [Releases](https://github.com/khanetor/ztop/releases), unpack it with `tar -xzf` and run `ztop`. There are programs for Macs with Apple silicon (macOS 13 or later), and for Linux and Windows on x86-64.
+
+macOS blocks downloaded programs that aren't notarized, so run `xattr -d com.apple.quarantine ztop` once.
+
 ## Build
 
 Needs Zig 0.17.1, and on a Mac the Xcode Command Line Tools.
@@ -15,7 +21,12 @@ zig build test
 sh tests/tmux-smoke.sh                # drives ztop in a real terminal, needs tmux
 ```
 
-GitHub Actions builds and tests every push on all three systems. Each run has the programs to download. macOS blocks downloaded programs that aren't notarized, so run `xattr -d com.apple.quarantine ztop` once.
+GitHub Actions builds and tests every push on all three systems. To publish a release, set the version in `build.zig.zon`, commit, then push a tag with the same number:
+
+```sh
+git tag -m 'ztop 0.1.0' v0.1.0
+git push origin main v0.1.0
+```
 
 ## Keys
 

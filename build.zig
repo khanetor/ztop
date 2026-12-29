@@ -14,6 +14,11 @@ pub fn build(b: *std.Build) void {
     switch (target.result.os.tag) {
         .macos => {
             app.addCSourceFile(.{ .file = b.path("src/darwin.c") });
+            // Zig only finds the SDK by itself when the target has no macOS version.
+            const sdk = std.mem.trim(u8, b.run(&.{ "xcrun", "--show-sdk-path" }), "\n");
+            app.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/include" }) });
+            app.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
+            app.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
             app.linkFramework("CoreFoundation", .{});
             app.linkFramework("IOKit", .{});
             app.linkSystemLibrary("IOReport", .{});
