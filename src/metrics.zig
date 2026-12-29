@@ -121,13 +121,16 @@ pub const Sampler = struct {
         return self.latest.swap(null, .acq_rel);
     }
 
-    pub fn run(self: *Sampler) std.Io.Cancelable!void {
+    /// Posts a `snapshot` event to the loop whenever `take` has something new.
+    pub fn run(self: *Sampler, loop: anytype) std.Io.Cancelable!void {
         while (true) {
             const start: std.Io.Timestamp = .now(self.io, .awake);
             // Rates need two samples, so take the second one early.
             const interval: std.Io.Duration = .fromMilliseconds(if (self.previous_time == null) 250 else 1000);
             if (self.collect(start)) |snapshot| {
                 if (self.latest.swap(snapshot, .acq_rel)) |unread| unread.destroy();
+                // A full queue needs no reminder, and a closed one means that ztop is quitting.
+                _ = loop.tryPostEvent(.snapshot) catch |err| if (err == error.Canceled) return error.Canceled;
             } else |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.OutOfMemory => {},

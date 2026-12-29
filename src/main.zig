@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const vaxis = @import("vaxis");
-const vxfw = vaxis.vxfw;
 const metrics = @import("metrics.zig");
 const chart = @import("chart.zig");
 const processes = @import("processes.zig");
@@ -24,17 +23,81 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         },
     };
-    var sampler = metrics.Sampler.init(init.gpa, init.io);
-    defer sampler.deinit();
-    var collect = try init.io.concurrent(metrics.Sampler.run, .{&sampler});
-    defer collect.cancel(init.io) catch {};
-
+    const gpa = init.gpa;
     var buffer: [4096]u8 = undefined;
-    var app = try vxfw.App.init(init.io, init.gpa, init.environ_map, &buffer);
-    defer app.deinit();
-    var dashboard: Dashboard = .init(init.gpa, &sampler, mode, try .init(init.gpa));
+    var tty: vaxis.Tty = try .init(init.io, &buffer);
+    defer tty.deinit();
+    const writer = tty.writer();
+    var vx = try vaxis.init(init.io, gpa, init.environ_map, .{});
+    defer vx.deinit(gpa, writer);
+    var sampler: metrics.Sampler = .init(gpa, init.io);
+    defer sampler.deinit();
+    var dashboard: Dashboard = .init(gpa, &sampler, mode, try .init(gpa));
     defer dashboard.deinit();
-    try app.run(dashboard.widget(), .{ .framerate = 30 });
+    var frame: std.heap.ArenaAllocator = .init(gpa);
+    defer frame.deinit();
+
+    var loop: Loop = .init(init.io, &tty, &vx);
+    try loop.start();
+    defer loop.stop();
+    var collector = try init.io.concurrent(collect, .{ &sampler, &loop });
+    defer collector.cancel(init.io) catch {};
+
+    try vx.enterAltScreen(writer);
+    try vx.queryTerminal(writer, .fromSeconds(1));
+    // Without this, a terminal types pasted text as keys, which could stop a process.
+    vx.setPasteAllocator(gpa);
+    try vx.setBracketedPaste(writer, true);
+    try vx.subscribeToColorSchemeUpdates(writer);
+    try vx.queryColor(writer, .bg);
+    if (!vx.state.in_band_resize) try loop.installResizeHandler();
+    defer loop.uninstallResizeHandler();
+    vx.caps.sgr_pixels = false;
+    try vx.setMouseMode(writer, true);
+
+    while (true) {
+        var next: ?Event = loop.nextEvent() catch |err| return ended(err);
+        // Handles everything that has arrived before it draws, so that a burst of keys draws once.
+        while (next) |event| : (next = loop.tryEvent() catch |err| return ended(err)) {
+            switch (event) {
+                .winsize => |size| {
+                    try vx.resize(gpa, writer, size);
+                    dashboard.redraw = true;
+                },
+                else => try dashboard.handle(event),
+            }
+            if (event == .color_scheme) try vx.queryColor(writer, .bg);
+            if (dashboard.quit) return;
+        }
+        if (!dashboard.redraw) continue;
+        dashboard.redraw = false;
+        _ = frame.reset(.retain_capacity);
+        const win = vx.window();
+        win.clear();
+        win.hideCursor();
+        try dashboard.draw(win, frame.allocator());
+        try vx.render(writer);
+    }
+}
+
+const Event = union(enum) {
+    key_press: vaxis.Key,
+    mouse: vaxis.Mouse,
+    winsize: vaxis.Winsize,
+    color_report: vaxis.Color.Report,
+    color_scheme: vaxis.Color.Scheme,
+    /// The sampler has new data.
+    snapshot,
+};
+const Loop = vaxis.Loop(Event);
+
+fn collect(sampler: *metrics.Sampler, loop: *Loop) std.Io.Cancelable!void {
+    return sampler.run(loop);
+}
+
+/// Closing the terminal ends the input, which isn't an error.
+fn ended(err: anyerror) anyerror!void {
+    if (err != error.EndOfStream) return err;
 }
 
 const usage =
@@ -226,6 +289,8 @@ const Dashboard = struct {
     overlay: ?Overlay = null,
     overlay_arena: std.heap.ArenaAllocator,
     overlay_scroll: usize = 0,
+    redraw: bool = true,
+    quit: bool = false,
 
     fn init(gpa: std.mem.Allocator, sampler: *metrics.Sampler, mode: Theme.Mode, history: chart.History) Dashboard {
         return .{ .gpa = gpa, .sampler = sampler, .mode = mode, .history = history, .proc_arena = .init(gpa), .overlay_arena = .init(gpa) };
@@ -237,10 +302,6 @@ const Dashboard = struct {
         self.folded.deinit(self.gpa);
         self.proc_arena.deinit();
         self.overlay_arena.deinit();
-    }
-
-    fn widget(self: *Dashboard) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
     }
 
     fn theme(self: *const Dashboard) *const Theme {
@@ -333,40 +394,31 @@ const Dashboard = struct {
         return true;
     }
 
-    fn event(ptr: *anyopaque, ctx: *vxfw.EventContext, evt: vxfw.Event) !void {
-        const self: *Dashboard = @ptrCast(@alignCast(ptr));
-        switch (evt) {
-            .init => {
-                // libvaxis only asks for the background on truecolor terminals.
-                try ctx.queryColor(.bg);
-                try ctx.tick(0, self.widget());
-            },
+    fn handle(self: *Dashboard, event: Event) !void {
+        switch (event) {
+            .winsize => {},
             .color_scheme => |scheme| {
                 self.dark_background = scheme == .dark;
-                try ctx.queryColor(.bg);
-                ctx.consumeAndRedraw();
+                self.redraw = true;
             },
             .color_report => |report| if (report.kind == .bg) {
                 self.dark_background = Theme.isDark(report.value);
-                ctx.consumeAndRedraw();
+                self.redraw = true;
             },
-            .tick => {
-                if (self.sampler.take()) |snapshot| {
-                    if (self.frozen) {
-                        // The graphs have no hole after a freeze, because they keep recording.
-                        self.history.push(snapshot.sample);
-                        snapshot.destroy();
-                    } else {
-                        try self.refresh(snapshot);
-                        ctx.consumeAndRedraw();
-                    }
+            .snapshot => {
+                const snapshot = self.sampler.take() orelse return;
+                if (self.frozen) {
+                    // The graphs have no hole after a freeze, because they keep recording.
+                    self.history.push(snapshot.sample);
+                    return snapshot.destroy();
                 }
-                try ctx.tick(100, self.widget());
+                try self.refresh(snapshot);
+                self.redraw = true;
             },
             .key_press => |key| {
                 if (key.isModifier()) return;
-                if (key.matches('c', .{ .ctrl = true })) ctx.quit = true else try self.press(ctx, key);
-                ctx.consumeAndRedraw();
+                if (key.matches('c', .{ .ctrl = true })) self.quit = true else try self.press(key);
+                self.redraw = true;
             },
             .mouse => |mouse| {
                 if (mouse.type != .press) return;
@@ -377,7 +429,8 @@ const Dashboard = struct {
                 };
                 if (self.overlay != null) {
                     self.moveOverlay(3 * wheel);
-                    return ctx.consumeAndRedraw();
+                    self.redraw = true;
+                    return;
                 }
                 for (self.rects, panels) |rect, panel| {
                     if (!rect.contains(mouse.col, mouse.row)) continue;
@@ -385,11 +438,10 @@ const Dashboard = struct {
                     if (wheel != 0) {
                         if (self.activeTable()) |t| t.move(3 * wheel) else self.zoom(15 * wheel);
                     } else if (mouse.button == .left) try self.click(panel, mouse.col, mouse.row);
-                    ctx.consumeAndRedraw();
+                    self.redraw = true;
                     break;
                 }
             },
-            else => {},
         }
     }
 
@@ -409,14 +461,14 @@ const Dashboard = struct {
         if (panel == .processes and y == t.top) try self.showProcesses();
     }
 
-    fn press(self: *Dashboard, ctx: *vxfw.EventContext, key: vaxis.Key) !void {
+    fn press(self: *Dashboard, key: vaxis.Key) !void {
         if (self.overlay != null) return self.pressOverlay(key);
         if (self.searching and try self.searchKey(key)) return;
         const pending = self.pending;
         self.pending = 0;
         const Key = vaxis.Key;
         if (key.matchesAny(&.{ 'q', 'Q' }, .{})) {
-            ctx.quit = true;
+            self.quit = true;
         } else if (key.matches('?', .{})) {
             self.open(.{ .text = .{ .title = "Help", .body = help } });
         } else if (key.matches('/', .{})) {
@@ -577,38 +629,33 @@ const Dashboard = struct {
         self.open(.{ .text = .{ .title = "Stop process", .body = body } });
     }
 
-    fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *Dashboard = @ptrCast(@alignCast(ptr));
-        const surface = try vxfw.Surface.init(ctx.arena, self.widget(), ctx.max.size());
-        var screen: vaxis.Screen = undefined;
-        const win = surface.window(ctx, &screen);
+    fn draw(self: *Dashboard, win: vaxis.Window, arena: std.mem.Allocator) !void {
         self.rects = @splat(.{});
         self.size = .{ win.width, win.height };
         const snapshot = self.snapshot orelse {
             table.text(win, 0, 0, win.width, "ztop: collecting system metrics…", .{});
-            return surface;
+            return;
         };
         if (self.expanded and win.width >= 24 and win.height >= 5) {
             self.rects[@backingInt(self.focus)] = .{ .w = win.width, .h = win.height };
-            try self.drawPanel(win, ctx.arena, snapshot, self.focus);
+            try self.drawPanel(win, arena, snapshot, self.focus);
         } else if (win.width >= 64 and win.height >= 20) {
             self.rects = layout(win.width, win.height, snapshot.battery != null);
-            for (panels) |panel| try self.drawPanel(win, ctx.arena, snapshot, panel);
+            for (panels) |panel| try self.drawPanel(win, arena, snapshot, panel);
         } else {
-            const cpu = try label(ctx.arena, "CPU", snapshot.sample.avg);
-            const ram = try label(ctx.arena, "RAM", snapshot.sample.ram);
-            const gpu = try label(ctx.arena, "GPU", snapshot.sample.gpu);
-            table.text(win, 0, 0, win.width, try std.fmt.allocPrint(ctx.arena, "{s}  {s}", .{ cpu, ram }), .{});
+            const cpu = try label(arena, "CPU", snapshot.sample.avg);
+            const ram = try label(arena, "RAM", snapshot.sample.ram);
+            const gpu = try label(arena, "GPU", snapshot.sample.gpu);
+            table.text(win, 0, 0, win.width, try std.fmt.allocPrint(arena, "{s}  {s}", .{ cpu, ram }), .{});
             table.text(win, 0, 1, win.width, gpu, .{});
             table.text(win, 0, 2, win.width, "Enlarge for graphs (64×20)", dim);
             if (win.height >= 7) {
                 self.focus = .processes;
                 self.rects[@backingInt(Panel.processes)] = .{ .y = 3, .w = win.width, .h = win.height - 3 };
-                try self.drawPanel(win, ctx.arena, snapshot, .processes);
+                try self.drawPanel(win, arena, snapshot, .processes);
             }
         }
-        try self.drawOverlay(win, ctx.arena);
-        return surface;
+        try self.drawOverlay(win, arena);
     }
 
     fn drawOverlay(self: *Dashboard, win: vaxis.Window, arena: std.mem.Allocator) !void {
@@ -948,13 +995,11 @@ test "theme arguments" {
 const TestDashboard = struct {
     sampler: metrics.Sampler,
     dashboard: Dashboard,
-    ctx: vxfw.EventContext,
 
     fn init(self: *TestDashboard) !void {
         const gpa = std.testing.allocator;
         self.sampler = .init(gpa, std.testing.io);
         self.dashboard = .init(gpa, &self.sampler, .auto, try .init(gpa));
-        self.ctx = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
         const snapshot = try gpa.create(metrics.Snapshot);
         snapshot.* = .{ .arena = .init(gpa), .sample = .{ .time = .{ .nanoseconds = 0 }, .avg = 50, .rx = 1000 }, .core_count = 4, .ram = .{ .used = 1, .total = 2 } };
         errdefer snapshot.destroy();
@@ -973,17 +1018,16 @@ const TestDashboard = struct {
     fn deinit(self: *TestDashboard) void {
         self.dashboard.deinit();
         self.sampler.deinit();
-        self.ctx.cmds.deinit(std.testing.allocator);
     }
 
     fn keys(self: *TestDashboard, text: []const u8) !void {
         var characters = (try std.unicode.Utf8View.init(text)).iterator();
         while (characters.nextCodepointSlice()) |bytes|
-            try self.dashboard.press(&self.ctx, .{ .codepoint = try std.unicode.utf8Decode(bytes), .text = bytes });
+            try self.dashboard.press(.{ .codepoint = try std.unicode.utf8Decode(bytes), .text = bytes });
     }
 
     fn key(self: *TestDashboard, codepoint: u21, mods: vaxis.Key.Modifiers) !void {
-        try self.dashboard.press(&self.ctx, .{ .codepoint = codepoint, .mods = mods });
+        try self.dashboard.press(.{ .codepoint = codepoint, .mods = mods });
     }
 
     fn name(self: *TestDashboard, row: usize) []const u8 {
@@ -1021,7 +1065,7 @@ test "searching filters processes by name while typing" {
     try std.testing.expectEqual(0, t.dashboard.query_len);
 
     try t.keys(&@as([100]u8, @splat('q')));
-    try std.testing.expect(!t.ctx.quit);
+    try std.testing.expect(!t.dashboard.quit);
     try std.testing.expectEqual(0, t.dashboard.procs.rows.len);
     // Nothing is selected, so these must not do anything.
     try t.key(vaxis.Key.enter, .{});
@@ -1098,20 +1142,15 @@ test "every view draws at every size" {
     defer t.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    vxfw.DrawContext.init(.unicode);
     for ([_][]const u8{ "", "?", "\x1bdd", "\x1bt/x", "\x1b\x1bf", "e", "e" }, 0..) |text, step| {
         for (text) |c| if (c == '\x1b') try t.key(vaxis.Key.escape, .{}) else try t.keys(&.{c});
         if (step == 4) t.dashboard.tabs = @splat(.graph);
         for (0..44) |h| for ([_]u16{ 0, 1, 2, 5, 11, 12, 20, 24, 40, 63, 64, 65, 80, 100, 160, 260 }) |w| for (panels) |panel| {
             if (t.dashboard.expanded) t.dashboard.focus = panel else if (panel != .cpu) continue;
             _ = arena.reset(.retain_capacity);
-            _ = try t.dashboard.widget().draw(.{
-                .arena = arena.allocator(),
-                .min = .{},
-                .max = .{ .width = w, .height = @intCast(h) },
-                .cell_size = .{},
-                .now = .{ .nanoseconds = 0 },
-            });
+            var screen: vaxis.Screen = try .init(arena.allocator(), .{ .rows = @intCast(h), .cols = w, .x_pixel = 0, .y_pixel = 0 });
+            const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = w, .height = @intCast(h), .screen = &screen };
+            try t.dashboard.draw(win, arena.allocator());
         };
     }
 }
