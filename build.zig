@@ -13,6 +13,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
     });
     app.addCSourceFile(.{ .file = b.path("src/darwin.c") });
+    app.linkFramework("CoreFoundation", .{});
+    app.linkFramework("IOKit", .{});
     const exe = b.addExecutable(.{ .name = "ztop", .root_module = app });
     b.installArtifact(exe);
 

@@ -26,6 +26,7 @@ const muted: vaxis.Cell.Style = .{ .dim = true };
 const Dashboard = struct {
     stats: metrics.Metrics = .{},
     cpu: History = .{},
+    gpu: History = .{},
     ram: History = .{},
 
     fn widget(self: *Dashboard) vxfw.Widget {
@@ -38,6 +39,7 @@ const Dashboard = struct {
             .init, .tick => {
                 self.stats.sample();
                 self.cpu.push(self.stats.cpu);
+                self.gpu.push(self.stats.gpu);
                 self.ram.push(if (self.stats.memory) |mem| mem.percent() else null);
                 try ctx.tick(1000, self.widget());
                 ctx.consumeAndRedraw();
@@ -61,7 +63,8 @@ const Dashboard = struct {
 
         try metricLine(win, ctx.arena, 2, "CPU", self.stats.cpu, null, &self.cpu);
         try metricLine(win, ctx.arena, 3, "RAM", null, self.stats.memory, &self.ram);
-        try metricLine(win, ctx.arena, 4, "Disk", null, self.stats.disk, null);
+        try metricLine(win, ctx.arena, 4, "GPU", self.stats.gpu, null, &self.gpu);
+        try metricLine(win, ctx.arena, 5, "Disk", null, self.stats.disk, null);
         return surface;
     }
 };

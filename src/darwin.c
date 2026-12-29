@@ -1,3 +1,5 @@
+#include <CoreFoundation/CFNumber.h>
+#include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <stdint.h>
 #include <sys/mount.h>
@@ -31,6 +33,32 @@ int ztop_memory(uint64_t *used, uint64_t *total) {
     uint64_t pages = (uint64_t)vm.internal_page_count + vm.wire_count + vm.compressor_page_count;
     *used = (pages > vm.purgeable_count ? pages - vm.purgeable_count : 0) * page_size;
     return 1;
+}
+
+int ztop_gpu(void) {
+    io_iterator_t devices;
+    CFMutableDictionaryRef match = IOServiceMatching("IOAccelerator");
+    if (!match || IOServiceGetMatchingServices(kIOMainPortDefault, match, &devices) != KERN_SUCCESS) return -1;
+
+    // shortcut: report the busiest GPU, split out devices when adding a GPU list.
+    int busiest = -1;
+    io_service_t device;
+    while ((device = IOIteratorNext(devices))) {
+        CFTypeRef stats = IORegistryEntryCreateCFProperty(device, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
+        IOObjectRelease(device);
+        if (!stats) continue;
+        if (CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
+            CFTypeRef number = CFDictionaryGetValue(stats, CFSTR("Device Utilization %"));
+            int value;
+            if (number && CFGetTypeID(number) == CFNumberGetTypeID() &&
+                CFNumberGetValue(number, kCFNumberIntType, &value) && value >= 0 && value <= 100 && value > busiest) {
+                busiest = value;
+            }
+        }
+        CFRelease(stats);
+    }
+    IOObjectRelease(devices);
+    return busiest;
 }
 
 int ztop_disk(uint64_t *used, uint64_t *total) {

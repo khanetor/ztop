@@ -1,6 +1,7 @@
 const std = @import("std");
 
 extern fn ztop_cpu(ticks: *[4]u32) c_int;
+extern fn ztop_gpu() c_int;
 extern fn ztop_memory(used: *u64, total: *u64) c_int;
 extern fn ztop_disk(used: *u64, total: *u64) c_int;
 
@@ -16,6 +17,7 @@ pub const Capacity = struct {
 pub const Metrics = struct {
     previous_cpu: ?[4]u32 = null,
     cpu: ?u8 = null,
+    gpu: ?u8 = null,
     memory: ?Capacity = null,
     disk: ?Capacity = null,
 
@@ -28,6 +30,8 @@ pub const Metrics = struct {
         } else self.previous_cpu = null;
         self.memory = capacity(ztop_memory);
         self.disk = capacity(ztop_disk);
+        const gpu = ztop_gpu();
+        self.gpu = if (gpu >= 0 and gpu <= 100) @intCast(gpu) else null;
     }
 };
 
