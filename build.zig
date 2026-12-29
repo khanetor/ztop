@@ -13,11 +13,24 @@ pub fn build(b: *std.Build) void {
     });
     switch (target.result.os.tag) {
         .macos => {
-            app.addCSourceFile(.{ .file = b.path("src/darwin.c") });
+            const c = importC(b, app, &.{
+                "CoreFoundation/CoreFoundation.h",
+                "IOKit/IOBSD.h",
+                "IOKit/IOKitLib.h",
+                "libproc.h",
+                "mach/mach.h",
+                "net/if.h",
+                "net/if_mib.h",
+                "sys/mount.h",
+                "sys/socket.h",
+                "sys/sysctl.h",
+            });
             // Zig only finds the SDK by itself when the target has no macOS version.
             const sdk = std.mem.trim(u8, b.run(&.{ "xcrun", "--show-sdk-path" }), "\n");
-            app.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/include" }) });
-            app.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
+            const frameworks: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) };
+            c.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/include" }) });
+            c.addSystemFrameworkPath(frameworks);
+            app.addSystemFrameworkPath(frameworks);
             app.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
             app.linkFramework("CoreFoundation", .{});
             app.linkFramework("IOKit", .{});

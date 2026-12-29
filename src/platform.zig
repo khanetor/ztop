@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 
 pub const system = switch (builtin.os.tag) {
     .linux => @import("linux.zig"),
+    .macos => @import("darwin.zig"),
     else => @import("c_platform.zig"),
 };
 

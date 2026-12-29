@@ -31,7 +31,6 @@ extern fn ztop_cpus(ticks: *[platform.max_cpus][4]u32, max: c_int) c_int;
 extern fn ztop_memory(used: *u64, total: *u64) c_int;
 extern fn ztop_swap(used: *u64, total: *u64) c_int;
 extern fn ztop_gpu() c_int;
-extern fn ztop_ane(active: *f64) c_int;
 extern fn ztop_temps(out: [*]Temp, max: c_int) c_int;
 extern fn ztop_disks(out: [*]Disk, max: c_int) c_int;
 extern fn ztop_disk_total(bytes: *[2]u64) c_int;
@@ -40,7 +39,6 @@ extern fn ztop_network(bytes: *[2]u64) c_int;
 extern fn ztop_load(loads: *[3]f64) c_int;
 extern fn ztop_clock() u64;
 extern fn ztop_start(pid: c_int, start: *u64) c_int;
-extern fn ztop_process_details(process: *Raw) void;
 extern fn ztop_processes(out: [*]Raw, max: c_int) c_int;
 extern fn ztop_command(pid: c_int, buffer: [*]u8, size: c_int) c_int;
 extern fn ztop_terminate(pid: c_int, start: u64) c_int;
@@ -63,10 +61,6 @@ pub fn swap(_: Io) Io.Cancelable!?platform.Capacity {
 pub fn gpu(_: Io) Io.Cancelable!?f64 {
     const value = ztop_gpu();
     return if (value >= 0) @floatFromInt(value) else null;
-}
-pub fn neuralEngine() ?f64 {
-    var out: f64 = undefined;
-    return if (ztop_ane(&out) != 0) out else null;
 }
 pub fn temps(arena: std.mem.Allocator, _: Io) Error![]platform.Temp {
     const raw = try arena.alloc(Temp, platform.max_temps);
@@ -124,16 +118,7 @@ pub fn terminate(pid: u32, started: u64) error{ ProcessNotFound, PermissionDenie
         else => error.PermissionDenied,
     };
 }
-pub fn processes(arena: std.mem.Allocator, io: Io) Error![]Process {
-    if (@import("builtin").os.tag == .macos) {
-        const list = try processes_zig.readPs(arena, io);
-        for (list) |*process| {
-            var raw: Raw = .{ .pid = @intCast(process.pid) };
-            ztop_process_details(&raw);
-            try finish(arena, process, &raw);
-        }
-        return list;
-    }
+pub fn processes(arena: std.mem.Allocator, _: Io) Error![]Process {
     var max: usize = 1024;
     const raw = while (true) : (max *= 2) {
         const buffer = try arena.alloc(Raw, max);
