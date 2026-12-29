@@ -50,6 +50,20 @@ Expand the process panel to see all its columns: disk use, user, state, uptime, 
 
 Colors follow the background of the terminal. Force them with `ztop --theme dark` or `ztop --theme light`.
 
+## Speed
+
+ztop compared with bottom 0.16.1. Lower is better.
+
+| | ztop | bottom |
+|---|---|---|
+| Reaction to a key | 0.6 ms | 1.1 ms |
+| CPU when idle, share of one core | 10.7% | 16.2% |
+| CPU while holding a key, share of one core | 10.7% | 19.4% |
+| Start until real numbers show | 0.23 s | 0.55 s |
+| Memory footprint | 11.0 MB | 15.8 MB |
+
+Medians of 8 runs each in random order, in December 2026 on an M4 Pro with macOS 27.3. Both used their default settings in a 160×48 terminal and updated every second. CPU includes the helper programs that each one starts. The two don't do identical work: ztop also reads the Neural Engine, the battery and full commands. macOS checks a new program the first time it runs, so the first start takes longer.
+
 ## What each system reports
 
 No system needs `sudo`. Values that aren't available show as `N/A`.
