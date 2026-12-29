@@ -1,3 +1,5 @@
+#include "platform.h"
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOKitLib.h>
@@ -5,11 +7,11 @@
 #include <mach/mach.h>
 #include <net/if.h>
 #include <net/if_mib.h>
-#include <stdint.h>
-#include <string.h>
+#include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 
 typedef const void *HIDRef;
 HIDRef IOHIDEventSystemClientCreate(CFAllocatorRef);
@@ -28,25 +30,20 @@ CFStringRef IOReportChannelGetChannelName(CFDictionaryRef);
 int IOReportStateGetCount(CFDictionaryRef);
 int64_t IOReportStateGetResidency(CFDictionaryRef, int);
 
-struct ztop_temp {
-    char name[64];
-    double celsius;
-};
-
-struct ztop_disk {
-    char name[64];
-    char mount[256];
-    uint64_t total, free, read, written;
-    int has_io;
-};
+static int dict_i64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
+    CFTypeRef number = CFDictionaryGetValue(dict, key);
+    return number && CFGetTypeID(number) == CFNumberGetTypeID() && CFNumberGetValue(number, kCFNumberSInt64Type, out);
+}
 
 static int dict_u64(CFDictionaryRef dict, CFStringRef key, uint64_t *out) {
-    CFTypeRef number = CFDictionaryGetValue(dict, key);
     int64_t value;
-    if (!number || CFGetTypeID(number) != CFNumberGetTypeID() ||
-        !CFNumberGetValue(number, kCFNumberSInt64Type, &value) || value < 0) return 0;
+    if (!dict_i64(dict, key, &value) || value < 0) return 0;
     *out = value;
     return 1;
+}
+
+int ztop_load(double loads[3]) {
+    return getloadavg(loads, 3) == 3;
 }
 
 int ztop_cpus(uint32_t (*ticks)[4], int max) {
@@ -201,22 +198,22 @@ int ztop_temps(struct ztop_temp *out, int max) {
                     CFStringGetCString(product, name, sizeof(name), kCFStringEncodingUTF8);
         CFRelease(product);
         if (!named) continue;
-        int slot = 0;
-        while (slot < count && strcmp(out[slot].name, name) != 0) slot++;
-        if (slot == count) {
-            if (count == max) continue;
-            memcpy(out[count].name, name, sizeof(name));
-            out[count++].celsius = celsius;
-        } else if (celsius > out[slot].celsius) {
-            out[slot].celsius = celsius;
-        }
+        count = add_temp(out, count, max, name, celsius);
     }
     CFRelease(services);
     return count;
 }
 
+static int driver_io(io_registry_entry_t driver, uint64_t *read, uint64_t *written) {
+    CFTypeRef stats = IORegistryEntryCreateCFProperty(driver, CFSTR("Statistics"), kCFAllocatorDefault, 0);
+    if (!stats) return 0;
+    int ok = CFGetTypeID(stats) == CFDictionaryGetTypeID() &&
+             dict_u64(stats, CFSTR("Bytes (Read)"), read) && dict_u64(stats, CFSTR("Bytes (Write)"), written);
+    CFRelease(stats);
+    return ok;
+}
+
 static int disk_io(const char *bsd_name, uint64_t *read, uint64_t *written) {
-    int ok = 0;
     io_registry_entry_t entry = IOServiceGetMatchingService(kIOMainPortDefault, IOBSDNameMatching(kIOMainPortDefault, 0, bsd_name));
     while (entry && !IOObjectConformsTo(entry, "IOBlockStorageDriver")) {
         io_registry_entry_t parent = 0;
@@ -225,13 +222,30 @@ static int disk_io(const char *bsd_name, uint64_t *read, uint64_t *written) {
         entry = parent;
     }
     if (!entry) return 0;
-    CFTypeRef stats = IORegistryEntryCreateCFProperty(entry, CFSTR("Statistics"), kCFAllocatorDefault, 0);
+    int ok = driver_io(entry, read, written);
     IOObjectRelease(entry);
-    if (!stats) return 0;
-    if (CFGetTypeID(stats) == CFDictionaryGetTypeID())
-        ok = dict_u64(stats, CFSTR("Bytes (Read)"), read) && dict_u64(stats, CFSTR("Bytes (Write)"), written);
-    CFRelease(stats);
     return ok;
+}
+
+// Volumes share the counters of their physical disk, so the total comes from the drivers.
+int ztop_disk_total(uint64_t bytes[2]) {
+    io_iterator_t drivers;
+    CFMutableDictionaryRef match = IOServiceMatching("IOBlockStorageDriver");
+    if (!match || IOServiceGetMatchingServices(kIOMainPortDefault, match, &drivers) != KERN_SUCCESS) return 0;
+    int found = 0;
+    bytes[0] = bytes[1] = 0;
+    io_service_t driver;
+    while ((driver = IOIteratorNext(drivers))) {
+        uint64_t read, written;
+        if (driver_io(driver, &read, &written)) {
+            found = 1;
+            bytes[0] += read;
+            bytes[1] += written;
+        }
+        IOObjectRelease(driver);
+    }
+    IOObjectRelease(drivers);
+    return found;
 }
 
 int ztop_disks(struct ztop_disk *out, int max) {
@@ -250,13 +264,74 @@ int ztop_disks(struct ztop_disk *out, int max) {
     return count;
 }
 
-int ztop_process_io(int pid, uint64_t counters[3]) {
-    struct rusage_info_v2 usage;
-    if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&usage) != 0) return 0;
-    counters[0] = usage.ri_diskio_bytesread;
-    counters[1] = usage.ri_diskio_byteswritten;
-    counters[2] = usage.ri_proc_start_abstime;
+uint64_t ztop_clock(void) {
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    return (uint64_t)now.tv_sec * 1000000 + now.tv_usec;
+}
+
+int ztop_start(int pid, uint64_t *start) {
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+    if (sysctl(mib, 4, &info, &size, NULL, 0) != 0 || size == 0) return 0;
+    *start = (uint64_t)info.kp_proc.p_starttime.tv_sec * 1000000 + info.kp_proc.p_starttime.tv_usec;
     return 1;
+}
+
+// Adds what `ps` can't report. Threads and disk use are only readable for the user's own processes.
+void ztop_process_details(struct ztop_process *process) {
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(process->pid, path, sizeof(path)) > 0) {
+        const char *slash = strrchr(path, '/');
+        strlcpy(process->name, slash ? slash + 1 : path, sizeof(process->name));
+    }
+    ztop_start(process->pid, &process->start);
+    struct rusage_info_v2 usage;
+    if (proc_pid_rusage(process->pid, RUSAGE_INFO_V2, (rusage_info_t *)&usage) == 0) {
+        process->has_io = 1;
+        process->read = usage.ri_diskio_bytesread;
+        process->written = usage.ri_diskio_byteswritten;
+    }
+    struct proc_taskinfo task;
+    if (proc_pidinfo(process->pid, PROC_PIDTASKINFO, 0, &task, sizeof(task)) == sizeof(task))
+        process->threads = task.pti_threadnum;
+}
+
+// shortcut: reads the first battery, add a list when a Mac has more than one.
+int ztop_battery(struct ztop_battery *out) {
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    if (!service) return 0;
+    CFMutableDictionaryRef info = NULL;
+    kern_return_t status = IORegistryEntryCreateCFProperties(service, &info, kCFAllocatorDefault, 0);
+    IOObjectRelease(service);
+    if (status != KERN_SUCCESS || !info) return 0;
+
+    *out = (struct ztop_battery){ .percent = -1, .watts = -1, .health = -1, .seconds = -1, .state = BATTERY_UNKNOWN };
+    int64_t now, full, millivolts, milliamps, design, nominal, minutes;
+    if (dict_i64(info, CFSTR("CurrentCapacity"), &now) && dict_i64(info, CFSTR("MaxCapacity"), &full) && full > 0)
+        out->percent = 100.0 * now / full;
+    if (dict_i64(info, CFSTR("Voltage"), &millivolts) && dict_i64(info, CFSTR("Amperage"), &milliamps))
+        out->watts = (milliamps < 0 ? -milliamps : milliamps) * (double)millivolts / 1e6;
+
+    CFDictionaryRef data = CFDictionaryGetValue(info, CFSTR("BatteryData"));
+    if (!data || CFGetTypeID(data) != CFDictionaryGetTypeID()) data = info;
+    if ((dict_i64(info, CFSTR("DesignCapacity"), &design) || dict_i64(data, CFSTR("DesignCapacity"), &design)) &&
+        (dict_i64(info, CFSTR("NominalChargeCapacity"), &nominal) || dict_i64(data, CFSTR("NominalChargeCapacity"), &nominal)) &&
+        design > 0) out->health = nominal > design ? 100 : 100.0 * nominal / design;
+
+    CFBooleanRef charging = CFDictionaryGetValue(info, CFSTR("IsCharging"));
+    CFBooleanRef charged = CFDictionaryGetValue(info, CFSTR("FullyCharged"));
+    CFBooleanRef plugged = CFDictionaryGetValue(info, CFSTR("ExternalConnected"));
+    out->state = charging == kCFBooleanTrue ? BATTERY_CHARGING
+        : charged == kCFBooleanTrue ? BATTERY_FULL
+        : plugged == kCFBooleanTrue ? BATTERY_IDLE
+        : BATTERY_DISCHARGING;
+    // 65535 means that the system is still estimating.
+    if ((out->state == BATTERY_CHARGING || out->state == BATTERY_DISCHARGING) &&
+        dict_i64(info, CFSTR("TimeRemaining"), &minutes) && minutes > 0 && minutes < 65535) out->seconds = minutes * 60;
+    CFRelease(info);
+    return out->percent >= 0;
 }
 
 int ztop_network(uint64_t bytes[2]) {

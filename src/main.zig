@@ -1,9 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const metrics = @import("metrics.zig");
 const chart = @import("chart.zig");
+const processes = @import("processes.zig");
 const table = @import("table.zig");
+const view = @import("view.zig");
 const Theme = @import("theme.zig");
 const Color = vaxis.Cell.Color;
 const Table = table.Table;
@@ -29,8 +32,8 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var app = try vxfw.App.init(init.io, init.gpa, init.environ_map, &buffer);
     defer app.deinit();
-    var dashboard: Dashboard = .{ .sampler = &sampler, .mode = mode };
-    defer if (dashboard.snapshot) |snapshot| snapshot.destroy();
+    var dashboard: Dashboard = .init(init.gpa, &sampler, mode, try .init(init.gpa));
+    defer dashboard.deinit();
     try app.run(dashboard.widget(), .{ .framerate = 30 });
 }
 
@@ -39,8 +42,48 @@ const usage =
     \\
     \\  --theme  Colors for a dark or light terminal. The default, auto, follows the terminal's background.
     \\
-    \\Tab: select panel   e/Esc: expand/restore   /: search processes by name   q: quit
+    \\Press ? while ztop runs to see all keys, and q to quit.
     \\
+;
+
+const help =
+    \\MOVING AROUND
+    \\  Tab, Shift-Tab          next or previous panel
+    \\  Shift or Ctrl + arrows  panel in that direction
+    \\  H J K L                 panel to the left, below, above, right
+    \\  j k, Down Up            next or previous row
+    \\  g g, Home               first row
+    \\  G, End                  last row
+    \\  Ctrl-d, Ctrl-u          half a page down or up
+    \\  PgDn, PgUp              a page down or up
+    \\  h l, Left Right         other tab in Disks and Temperatures
+    \\  Mouse                   click a panel, row, tab or column title
+    \\
+    \\SCREEN
+    \\  e                       expand the panel, or go back
+    \\  Esc                     close, clear the search, or go back
+    \\  f                       freeze or continue
+    \\  + -, mouse wheel        zoom the graph in or out
+    \\  =                       reset the zoom
+    \\  ?                       this help
+    \\  q, Ctrl-C               quit
+    \\
+    \\PROCESSES
+    \\  /                       search by name
+    \\  c m n p                 sort by CPU, memory, name or PID
+    \\  I                       reverse the order
+    \\  t                       tree
+    \\  h l, Left Right         fold or unfold a branch of the tree
+    \\  Space                   fold or unfold
+    \\  a                       one row per app name
+    \\  %                       memory in percent or bytes
+    \\  P                       full commands instead of names
+    \\  w                       read the selected command
+    \\  d d, F9                 stop the selected process
+    \\
+    \\OTHER LISTS
+    \\  d m u n t p r w         sort Disks by each column
+    \\  s t                     sort Temperatures by sensor or value
 ;
 
 const Args = union(enum) { run: Theme.Mode, help, invalid };
@@ -73,24 +116,11 @@ const disk_columns: []const table.Column = &.{
     .{ .title = "Used", .key = 'u', .width = 9, .descending = true },
     .{ .title = "Free", .key = 'n', .width = 10 },
     .{ .title = "Total", .key = 't', .width = 10 },
-    .{ .title = "Used%", .width = 7, .descending = true },
-    .{ .title = "R/s", .width = 12, .descending = true },
-    .{ .title = "W/s", .width = 12, .descending = true },
+    .{ .title = "Used%", .key = 'p', .width = 10, .descending = true },
+    .{ .title = "R/s", .key = 'r', .width = 11, .descending = true },
+    .{ .title = "W/s", .key = 'w', .width = 11, .descending = true },
 };
-const proc_columns: []const table.Column = &.{
-    .{ .title = "PID", .key = 'p', .width = 8 },
-    .{ .title = "Name", .key = 'n', .width = 11, .flex = true },
-    .{ .title = "CPU%", .key = 'c', .width = 9, .descending = true },
-    .{ .title = "Mem%", .key = 'm', .width = 9, .descending = true },
-    .{ .title = "R/s", .width = 11, .descending = true },
-    .{ .title = "W/s", .width = 11, .descending = true },
-    .{ .title = "T.Read", .width = 10, .descending = true },
-    .{ .title = "T.Write", .width = 10, .descending = true },
-    .{ .title = "User", .width = 10 },
-    .{ .title = "State", .width = 10 },
-};
-
-const Panel = enum { cpu, memory, accelerators, temperatures, disks, network, processes };
+const Panel = enum { cpu, battery, memory, accelerators, temperatures, disks, network, processes };
 const panels = std.enums.values(Panel);
 const Rect = struct {
     x: u16 = 0,
@@ -103,42 +133,111 @@ const Rect = struct {
     }
 };
 
-fn layout(w: u16, h: u16) [panels.len]Rect {
-    const top = @max(6, h * @as(u32, 3) / 10);
-    const bottom = @max(6, h * @as(u32, 3) / 10);
-    const middle: u16 = @intCast(h - top - bottom);
+fn layout(w: u16, h: u16, battery: bool) [panels.len]Rect {
+    const top: u16 = @intCast(@max(6, h * @as(u32, 3) / 10));
+    const middle = h - 2 * top;
     const left: u16 = @intCast(@as(u32, w) * 57 / 100);
     const half = w / 2;
+    const side: u16 = if (battery) std.math.clamp(w / 4, 20, 34) else 0;
     return .{
-        .{ .w = w, .h = @intCast(top) },
-        .{ .y = @intCast(top), .w = left / 2, .h = middle },
-        .{ .x = left / 2, .y = @intCast(top), .w = left - left / 2, .h = middle },
-        .{ .x = left, .y = @intCast(top), .w = w - left, .h = middle / 2 },
-        .{ .x = left, .y = @intCast(top + middle / 2), .w = w - left, .h = middle - middle / 2 },
-        .{ .y = h - @as(u16, @intCast(bottom)), .w = half, .h = @intCast(bottom) },
-        .{ .x = half, .y = h - @as(u16, @intCast(bottom)), .w = w - half, .h = @intCast(bottom) },
+        .{ .w = w - side, .h = top },
+        .{ .x = w - side, .w = side, .h = if (battery) top else 0 },
+        .{ .y = top, .w = left / 2, .h = middle },
+        .{ .x = left / 2, .y = top, .w = left - left / 2, .h = middle },
+        .{ .x = left, .y = top, .w = w - left, .h = middle / 2 },
+        .{ .x = left, .y = top + middle / 2, .w = w - left, .h = middle - middle / 2 },
+        .{ .y = h - top, .w = half, .h = top },
+        .{ .x = half, .y = h - top, .w = w - half, .h = top },
     };
 }
 
+const Direction = enum { left, down, up, right };
+
+/// The closest panel in a direction, preferring the one that shares the longest edge.
+fn neighbor(rects: [panels.len]Rect, from: Panel, direction: Direction) ?Panel {
+    const a = rects[@backingInt(from)];
+    var best: ?Panel = null;
+    var best_gap: i32 = std.math.maxInt(i32);
+    var best_shared: i32 = 0;
+    for (rects, panels) |b, panel| {
+        if (b.w == 0 or panel == from) continue;
+        const gap: i32 = switch (direction) {
+            .left => @as(i32, a.x) - b.x - b.w,
+            .right => @as(i32, b.x) - a.x - a.w,
+            .up => @as(i32, a.y) - b.y - b.h,
+            .down => @as(i32, b.y) - a.y - a.h,
+        };
+        const shared: i32 = switch (direction) {
+            .left, .right => @as(i32, @min(a.y + a.h, b.y + b.h)) - @max(a.y, b.y),
+            .up, .down => @as(i32, @min(a.x + a.w, b.x + b.w)) - @max(a.x, b.x),
+        };
+        if (gap < 0 or shared <= 0 or gap > best_gap or (gap == best_gap and shared <= best_shared)) continue;
+        best = panel;
+        best_gap = gap;
+        best_shared = shared;
+    }
+    return best;
+}
+
+const Tab = enum { list, graph };
+
+const Target = struct { pid: u32, start: u64 };
+
+const Overlay = union(enum) {
+    text: struct { title: []const u8, body: []const u8 },
+    stop: struct { name: []const u8, targets: []const Target, choice: usize = 0 },
+};
+
 const Dashboard = struct {
+    gpa: std.mem.Allocator,
     sampler: *metrics.Sampler,
     mode: Theme.Mode = .auto,
     dark_background: bool = true,
     snapshot: ?*metrics.Snapshot = null,
-    history: chart.History = .{},
+    history: chart.History,
+    frozen: bool = false,
     focus: Panel = .processes,
     expanded: bool = false,
+    size: [2]u16 = .{ 0, 0 },
     rects: [panels.len]Rect = @splat(.{}),
+    spans: [panels.len]u16 = @splat(chart.default_span),
+    tabs: [panels.len]Tab = @splat(.list),
+    /// Where the tab titles start on the screen, and where the last one ends.
+    tab_edges: [panels.len][3]i32 = @splat(@splat(0)),
     cpu_names: [metrics.max_cpus][8]u8 = undefined,
     cpu_values: [metrics.max_cpus + 2][2]Value = undefined,
     cpu_rows: [metrics.max_cpus + 2]table.Row = undefined,
     cpus: Table = .{ .columns = cpu_columns },
     temps: Table = .{ .columns = temp_columns, .sort = 0 },
     disks: Table = .{ .columns = disk_columns, .sort = 0 },
-    procs: Table = .{ .columns = proc_columns, .sort = 2, .descending = true },
+    procs: Table = .{ .columns = &view.columns, .sort = 2, .descending = true },
+    proc_columns: [view.columns.len]table.Column = view.columns,
+    proc_entries: []view.Entry = &.{},
+    proc_arena: std.heap.ArenaAllocator,
+    proc_mode: view.Mode = .list,
+    full_command: bool = false,
+    memory_as_bytes: bool = false,
+    folded: view.Folded = .empty,
     searching: bool = false,
     query_buffer: [64]u8 = undefined,
     query_len: usize = 0,
+    /// The first key of `dd` or `gg`.
+    pending: u21 = 0,
+    overlay: ?Overlay = null,
+    overlay_arena: std.heap.ArenaAllocator,
+    overlay_scroll: usize = 0,
+
+    fn init(gpa: std.mem.Allocator, sampler: *metrics.Sampler, mode: Theme.Mode, history: chart.History) Dashboard {
+        return .{ .gpa = gpa, .sampler = sampler, .mode = mode, .history = history, .proc_arena = .init(gpa), .overlay_arena = .init(gpa) };
+    }
+
+    fn deinit(self: *Dashboard) void {
+        if (self.snapshot) |snapshot| snapshot.destroy();
+        self.history.deinit(self.gpa);
+        self.folded.deinit(self.gpa);
+        self.proc_arena.deinit();
+        self.overlay_arena.deinit();
+    }
 
     fn widget(self: *Dashboard) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
@@ -149,7 +248,12 @@ const Dashboard = struct {
         return if (dark) &Theme.dark else &Theme.light;
     }
 
+    fn tab(self: *Dashboard, panel: Panel) ?*Tab {
+        return if (panel == .disks or panel == .temperatures) &self.tabs[@backingInt(panel)] else null;
+    }
+
     fn activeTable(self: *Dashboard) ?*Table {
+        if (self.tab(self.focus)) |active| if (active.* == .graph) return null;
         return switch (self.focus) {
             .cpu => &self.cpus,
             .temperatures => &self.temps,
@@ -159,10 +263,12 @@ const Dashboard = struct {
         };
     }
 
-    fn refresh(self: *Dashboard, snapshot: *metrics.Snapshot) void {
+    fn refresh(self: *Dashboard, snapshot: *metrics.Snapshot) !void {
         if (self.snapshot) |previous| previous.destroy();
         self.snapshot = snapshot;
         self.history.push(snapshot.sample);
+        self.history.end = snapshot.sample.time;
+        if (snapshot.battery == null and self.focus == .battery) self.focus = .processes;
         self.cpu_values[0] = .{ .{ .text = "All" }, .{ .text = "" } };
         self.cpu_values[1] = .{ .{ .text = "AVG" }, percentage(snapshot.sample.avg) };
         for (0..snapshot.core_count) |i| {
@@ -174,46 +280,55 @@ const Dashboard = struct {
         self.cpus.setRows(self.cpu_rows[0..count]);
         self.temps.setRows(snapshot.temps);
         self.disks.setRows(snapshot.disks);
-        self.filterProcesses();
+        try self.showProcesses();
     }
 
-    /// Moves the processes that match the search to the front and shows only those.
-    fn filterProcesses(self: *Dashboard) void {
+    /// Rebuilds the process rows after new data or a change of view.
+    fn showProcesses(self: *Dashboard) !void {
         const snapshot = self.snapshot orelse return;
-        const all: []table.Row = snapshot.processes orelse &.{};
-        var found: usize = 0;
-        for (all) |*row| {
-            if (std.ascii.findIgnoreCase(row.*[1].text, self.query_buffer[0..self.query_len]) == null) continue;
-            const match = row.*;
-            row.* = all[found];
-            all[found] = match;
-            found += 1;
-        }
-        self.procs.setRows(all[0..found]);
+        const options: view.Options = .{
+            .mode = self.proc_mode,
+            .query = self.query_buffer[0..self.query_len],
+            .full_command = self.full_command,
+            .memory_as_bytes = self.memory_as_bytes,
+            .memory_total = snapshot.ram.total,
+            .folded = &self.folded,
+        };
+        self.proc_columns = view.columnsFor(options);
+        self.procs.columns = &self.proc_columns;
+        _ = self.proc_arena.reset(.retain_capacity);
+        const result = try view.build(self.proc_arena.allocator(), snapshot.processes orelse &.{}, options, &self.procs);
+        self.proc_entries = result.entries;
+        self.procs.setSortedRows(result.rows);
     }
 
-    fn setQueryLen(self: *Dashboard, len: usize) void {
+    fn selectedProcess(self: *const Dashboard) ?*const view.Entry {
+        if (self.procs.rows.len == 0) return null;
+        return &self.proc_entries[view.entryOf(self.procs.rows[self.procs.selected])];
+    }
+
+    fn setQueryLen(self: *Dashboard, len: usize) !void {
         self.query_len = len;
         self.procs.selected = 0;
-        self.filterProcesses();
+        try self.showProcesses();
     }
 
     /// Returns false for keys that keep their usual meaning while typing a search.
-    fn searchKey(self: *Dashboard, key: vaxis.Key) bool {
+    fn searchKey(self: *Dashboard, key: vaxis.Key) !bool {
         if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.escape, .{})) {
             self.searching = false;
         } else if (key.matches(vaxis.Key.backspace, .{})) {
             var len = self.query_len -| 1;
             while (len > 0 and self.query_buffer[len] & 0xc0 == 0x80) len -= 1;
-            self.setQueryLen(len);
+            try self.setQueryLen(len);
         } else if (key.matches('u', .{ .ctrl = true })) {
-            self.setQueryLen(0);
+            try self.setQueryLen(0);
         } else {
             const typed = key.text orelse return false;
             if (key.mods.ctrl or key.mods.alt or key.mods.super or typed.len == 0 or std.ascii.isControl(typed[0])) return false;
             if (typed.len > self.query_buffer.len - self.query_len) return true;
             @memcpy(self.query_buffer[self.query_len..][0..typed.len], typed);
-            self.setQueryLen(self.query_len + typed.len);
+            try self.setQueryLen(self.query_len + typed.len);
         }
         return true;
     }
@@ -237,45 +352,39 @@ const Dashboard = struct {
             },
             .tick => {
                 if (self.sampler.take()) |snapshot| {
-                    self.refresh(snapshot);
-                    ctx.consumeAndRedraw();
+                    if (self.frozen) {
+                        // The graphs have no hole after a freeze, because they keep recording.
+                        self.history.push(snapshot.sample);
+                        snapshot.destroy();
+                    } else {
+                        try self.refresh(snapshot);
+                        ctx.consumeAndRedraw();
+                    }
                 }
                 try ctx.tick(100, self.widget());
             },
             .key_press => |key| {
-                if (key.matches('c', .{ .ctrl = true })) {
-                    ctx.quit = true;
-                } else if (self.searching and self.searchKey(key)) {
-                    // The search used the key.
-                } else if (key.matchesAny(&.{ 'q', 'Q' }, .{})) {
-                    ctx.quit = true;
-                } else if (key.matches('/', .{})) {
-                    self.focus = .processes;
-                    self.searching = true;
-                } else if (key.matches(vaxis.Key.tab, .{}) or key.matches(vaxis.Key.tab, .{ .shift = true })) {
-                    self.searching = false;
-                    self.focus = panels[(@backingInt(self.focus) + @as(usize, if (key.mods.shift) panels.len - 1 else 1)) % panels.len];
-                } else if (key.matches('e', .{})) {
-                    self.expanded = !self.expanded;
-                } else if (key.matches(vaxis.Key.escape, .{})) {
-                    if (self.focus == .processes and self.query_len > 0) self.setQueryLen(0) else self.expanded = false;
-                } else if (self.activeTable()) |t| {
-                    if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) t.move(1) else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) t.move(-1) else if (key.matches(vaxis.Key.page_down, .{})) t.move(@intCast(t.visible)) else if (key.matches(vaxis.Key.page_up, .{})) t.move(-@as(isize, @intCast(t.visible))) else if (!t.sortKey(key)) return;
-                } else return;
+                if (key.isModifier()) return;
+                if (key.matches('c', .{ .ctrl = true })) ctx.quit = true else try self.press(ctx, key);
                 ctx.consumeAndRedraw();
             },
             .mouse => |mouse| {
                 if (mouse.type != .press) return;
+                const wheel: isize = switch (mouse.button) {
+                    .wheel_up => -1,
+                    .wheel_down => 1,
+                    else => 0,
+                };
+                if (self.overlay != null) {
+                    self.moveOverlay(3 * wheel);
+                    return ctx.consumeAndRedraw();
+                }
                 for (self.rects, panels) |rect, panel| {
                     if (!rect.contains(mouse.col, mouse.row)) continue;
-                    self.focus = panel;
-                    self.searching = self.searching and panel == .processes;
-                    if (self.activeTable()) |t| switch (mouse.button) {
-                        .left => t.click(mouse.col, mouse.row),
-                        .wheel_up => t.move(-3),
-                        .wheel_down => t.move(3),
-                        else => {},
-                    };
+                    self.select(panel);
+                    if (wheel != 0) {
+                        if (self.activeTable()) |t| t.move(3 * wheel) else self.zoom(15 * wheel);
+                    } else if (mouse.button == .left) try self.click(panel, mouse.col, mouse.row);
                     ctx.consumeAndRedraw();
                     break;
                 }
@@ -284,12 +393,197 @@ const Dashboard = struct {
         }
     }
 
+    fn select(self: *Dashboard, panel: Panel) void {
+        self.focus = panel;
+        self.searching = self.searching and panel == .processes;
+    }
+
+    fn click(self: *Dashboard, panel: Panel, x: i32, y: i32) !void {
+        const edges = self.tab_edges[@backingInt(panel)];
+        if (self.tab(panel)) |active| if (y == self.rects[@backingInt(panel)].y) {
+            if (x >= edges[0] and x < edges[2]) active.* = if (x < edges[1]) .list else .graph;
+            return;
+        };
+        const t = self.activeTable() orelse return;
+        t.click(x, y);
+        if (panel == .processes and y == t.top) try self.showProcesses();
+    }
+
+    fn press(self: *Dashboard, ctx: *vxfw.EventContext, key: vaxis.Key) !void {
+        if (self.overlay != null) return self.pressOverlay(key);
+        if (self.searching and try self.searchKey(key)) return;
+        const pending = self.pending;
+        self.pending = 0;
+        const Key = vaxis.Key;
+        if (key.matchesAny(&.{ 'q', 'Q' }, .{})) {
+            ctx.quit = true;
+        } else if (key.matches('?', .{})) {
+            self.open(.{ .text = .{ .title = "Help", .body = help } });
+        } else if (key.matches('/', .{})) {
+            self.focus = .processes;
+            self.searching = true;
+        } else if (key.matches(Key.tab, .{}) or key.matches(Key.tab, .{ .shift = true })) {
+            const step: usize = if (key.mods.shift) panels.len - 1 else 1;
+            var next = (@backingInt(self.focus) + step) % panels.len;
+            if (panels[next] == .battery and !self.hasBattery()) next = (next + step) % panels.len;
+            self.select(panels[next]);
+        } else if (panelDirection(key)) |direction| {
+            if (neighbor(layout(@max(64, self.size[0]), @max(20, self.size[1]), self.hasBattery()), self.focus, direction)) |panel| self.select(panel);
+        } else if (key.matches('e', .{})) {
+            self.expanded = !self.expanded;
+        } else if (key.matches(Key.escape, .{})) {
+            if (self.focus == .processes and self.query_len > 0) try self.setQueryLen(0) else self.expanded = false;
+        } else if (key.matches('f', .{})) {
+            self.frozen = !self.frozen;
+        } else if (self.focus == .processes and try self.pressProcesses(key, pending)) {
+            // Handled.
+        } else if (self.tab(self.focus) != null and (key.matchesAny(&.{ 'h', Key.left }, .{}) or key.matchesAny(&.{ 'l', Key.right }, .{}))) {
+            self.tab(self.focus).?.* = if (key.matchesAny(&.{ 'h', Key.left }, .{})) .list else .graph;
+        } else if (self.graphHasFocus() and key.matches('+', .{})) {
+            self.zoom(-15);
+        } else if (self.graphHasFocus() and key.matches('-', .{})) {
+            self.zoom(15);
+        } else if (self.graphHasFocus() and key.matches('=', .{})) {
+            self.spans[@backingInt(self.focus)] = chart.default_span;
+        } else if (self.activeTable()) |t| {
+            if (key.matches('g', .{})) {
+                if (pending == 'g') t.selected = 0 else self.pending = 'g';
+            } else if (listMove(key, t.visible)) |delta| t.move(delta) else _ = t.sortKey(key);
+        }
+    }
+
+    /// Returns false for keys that work the same in every list.
+    fn pressProcesses(self: *Dashboard, key: vaxis.Key, pending: u21) !bool {
+        const Key = vaxis.Key;
+        if (key.matches(Key.f9, .{}) or (key.matches('d', .{}) and pending == 'd')) {
+            try self.askToStop();
+        } else if (key.matches('d', .{})) {
+            self.pending = 'd';
+        } else if (key.matches('w', .{})) {
+            const entry = self.selectedProcess() orelse return true;
+            const arena = self.overlay_arena.allocator();
+            self.open(.{ .text = .{
+                .title = try std.fmt.allocPrint(arena, "Command of {s} ({d})", .{ entry.process.name, entry.process.pid }),
+                .body = try arena.dupe(u8, entry.process.command),
+            } });
+        } else {
+            const fold = key.matchesAny(&.{ 'h', Key.left }, .{});
+            const unfold = key.matchesAny(&.{ 'l', Key.right }, .{});
+            if (key.matches('t', .{})) {
+                self.proc_mode = if (self.proc_mode == .tree) .list else .tree;
+            } else if (key.matches('a', .{})) {
+                self.proc_mode = if (self.proc_mode == .group) .list else .group;
+            } else if (key.matches('P', .{})) {
+                self.full_command = !self.full_command;
+            } else if (key.matches('%', .{})) {
+                self.memory_as_bytes = !self.memory_as_bytes;
+            } else if (key.matches('I', .{})) {
+                self.procs.descending = !self.procs.descending;
+            } else if (fold or unfold or key.matches(Key.space, .{})) {
+                const entry = self.selectedProcess() orelse return true;
+                if (self.proc_mode != .tree or !entry.has_children) return true;
+                const pid = entry.process.pid;
+                if (fold or (!unfold and !self.folded.contains(pid))) try self.folded.put(self.gpa, pid, {}) else _ = self.folded.remove(pid);
+            } else if (!self.procs.sortKey(key)) return false;
+            try self.showProcesses();
+        }
+        return true;
+    }
+
+    fn hasBattery(self: *const Dashboard) bool {
+        return if (self.snapshot) |snapshot| snapshot.battery != null else false;
+    }
+
+    fn graphHasFocus(self: *Dashboard) bool {
+        return switch (self.focus) {
+            .cpu, .memory, .accelerators, .network => true,
+            .disks, .temperatures => self.tab(self.focus).?.* == .graph,
+            .battery, .processes => false,
+        };
+    }
+
+    fn zoom(self: *Dashboard, seconds: isize) void {
+        if (!self.graphHasFocus()) return;
+        const span = &self.spans[@backingInt(self.focus)];
+        span.* = @intCast(std.math.clamp(span.* + seconds, chart.min_span, chart.max_span));
+    }
+
+    fn open(self: *Dashboard, overlay: Overlay) void {
+        self.overlay = overlay;
+        self.overlay_scroll = 0;
+    }
+
+    fn closeOverlay(self: *Dashboard) void {
+        self.overlay = null;
+        _ = self.overlay_arena.reset(.free_all);
+    }
+
+    fn moveOverlay(self: *Dashboard, delta: isize) void {
+        switch (self.overlay.?) {
+            // Drawing limits the scroll position to the text.
+            .text => self.overlay_scroll = @intCast(@max(0, @as(isize, @intCast(self.overlay_scroll)) +| delta)),
+            .stop => |*stop| stop.choice = @intCast(std.math.clamp(@as(isize, @intCast(stop.choice)) +| delta, 0, @as(isize, processes.signals.len - 1))),
+        }
+    }
+
+    fn pressOverlay(self: *Dashboard, key: vaxis.Key) !void {
+        if (key.matchesAny(&.{ vaxis.Key.escape, 'q', '?' }, .{})) return self.closeOverlay();
+        if (self.overlay.? == .stop and key.matches(vaxis.Key.enter, .{})) return self.stopProcesses();
+        const page = self.size[1] -| 6;
+        if (key.matches('g', .{})) self.moveOverlay(std.math.minInt(isize)) else if (listMove(key, page)) |delta| self.moveOverlay(delta);
+    }
+
+    /// Asks before stopping the selected process, or all processes of the selected group.
+    fn askToStop(self: *Dashboard) !void {
+        const entry = self.selectedProcess() orelse return;
+        const arena = self.overlay_arena.allocator();
+        var targets: std.ArrayList(Target) = .empty;
+        if (self.proc_mode == .group) {
+            const name = self.procs.rows[self.procs.selected][1].text;
+            for (self.snapshot.?.processes.?) |process| {
+                if (std.mem.eql(u8, name, if (self.full_command) process.command else process.name))
+                    try targets.append(arena, .{ .pid = process.pid, .start = process.start });
+            }
+        } else try targets.append(arena, .{ .pid = entry.process.pid, .start = entry.process.start });
+        for (targets.items) |target| if (target.pid == processes.self())
+            return self.open(.{ .text = .{ .title = "Stop process", .body = "This is ztop itself. Press q to quit." } });
+        const name = if (targets.items.len == 1)
+            try std.fmt.allocPrint(arena, "{s} ({d})", .{ entry.process.name, targets.items[0].pid })
+        else
+            try std.fmt.allocPrint(arena, "all {d} processes named {s}", .{ targets.items.len, entry.process.name });
+        self.open(.{ .stop = .{ .name = name, .targets = targets.items } });
+    }
+
+    fn stopProcesses(self: *Dashboard) !void {
+        const stop = self.overlay.?.stop;
+        var failed: usize = 0;
+        var reason: []const u8 = "";
+        for (stop.targets) |target| processes.send(target.pid, target.start, processes.signals[stop.choice]) catch |err| {
+            // Someone else stopping it first is what the user wanted anyway.
+            if (err == error.ProcessNotFound and stop.targets.len > 1) continue;
+            failed += 1;
+            reason = switch (err) {
+                error.ProcessNotFound => "It has already ended.",
+                error.PermissionDenied => "You don't have permission. It belongs to another user or to the system.",
+                else => @errorName(err),
+            };
+        };
+        if (failed == 0) return self.closeOverlay();
+        const arena = self.overlay_arena.allocator();
+        const body = if (stop.targets.len == 1)
+            try std.fmt.allocPrint(arena, "Couldn't stop {s}. {s}", .{ stop.name, reason })
+        else
+            try std.fmt.allocPrint(arena, "Couldn't stop {d} of {d}. {s}", .{ failed, stop.targets.len, reason });
+        self.open(.{ .text = .{ .title = "Stop process", .body = body } });
+    }
+
     fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *Dashboard = @ptrCast(@alignCast(ptr));
         const surface = try vxfw.Surface.init(ctx.arena, self.widget(), ctx.max.size());
         var screen: vaxis.Screen = undefined;
         const win = surface.window(ctx, &screen);
         self.rects = @splat(.{});
+        self.size = .{ win.width, win.height };
         const snapshot = self.snapshot orelse {
             table.text(win, 0, 0, win.width, "ztop: collecting system metrics…", .{});
             return surface;
@@ -298,7 +592,7 @@ const Dashboard = struct {
             self.rects[@backingInt(self.focus)] = .{ .w = win.width, .h = win.height };
             try self.drawPanel(win, ctx.arena, snapshot, self.focus);
         } else if (win.width >= 64 and win.height >= 20) {
-            self.rects = layout(win.width, win.height);
+            self.rects = layout(win.width, win.height, snapshot.battery != null);
             for (panels) |panel| try self.drawPanel(win, ctx.arena, snapshot, panel);
         } else {
             const cpu = try label(ctx.arena, "CPU", snapshot.sample.avg);
@@ -313,7 +607,50 @@ const Dashboard = struct {
                 try self.drawPanel(win, ctx.arena, snapshot, .processes);
             }
         }
+        try self.drawOverlay(win, ctx.arena);
         return surface;
+    }
+
+    fn drawOverlay(self: *Dashboard, win: vaxis.Window, arena: std.mem.Allocator) !void {
+        const overlay = self.overlay orelse return;
+        if (win.width < 12 or win.height < 3) return;
+        const palette = self.theme();
+        const width = @min(win.width - 2, 76);
+        const lines = try wrap(arena, win, switch (overlay) {
+            .text => |text| text.body,
+            .stop => |stop| try std.fmt.allocPrint(arena, "Stop {s}?", .{stop.name}),
+        }, width - 3);
+        const extra: usize = if (overlay == .stop) processes.signals.len + 1 else 0;
+        const height: u16 = @intCast(@min(win.height, lines.len + extra + 2));
+        const outer = win.child(.{ .x_off = @intCast((win.width - width) / 2), .y_off = @intCast((win.height - height) / 2), .width = width, .height = height });
+        outer.clear();
+        const inner = outer.child(.{ .border = .{ .where = .all, .glyphs = .single_square, .style = .{ .fg = palette.highlight } } });
+        borderLabel(outer, 1, switch (overlay) {
+            .text => |text| text.title,
+            .stop => "Stop process",
+        }, palette.highlight);
+        const hint = if (overlay == .stop) "Enter to send, Esc to cancel" else "Esc to close";
+        if (outer.width > 60) borderLabel(outer, outer.width - @as(u16, @intCast(hint.len)) - 4, hint, palette.highlight);
+
+        // On a short screen the choices matter more than the question, which stays in the title.
+        const text_height = inner.height -| extra;
+        self.overlay_scroll = @min(self.overlay_scroll, lines.len -| text_height);
+        const shown = lines[self.overlay_scroll..][0..@min(text_height, lines.len - self.overlay_scroll)];
+        for (shown, 0..) |line, y| table.text(inner, 1, @intCast(y), inner.width - 1, line, .{ .fg = palette.text });
+        if (lines.len > text_height and inner.height > 1) {
+            if (self.overlay_scroll > 0) table.text(inner, inner.width - 1, 0, 1, "▲", .{ .fg = palette.highlight });
+            if (self.overlay_scroll + text_height < lines.len) table.text(inner, inner.width - 1, inner.height - 1, 1, "▼", .{ .fg = palette.highlight });
+        }
+        if (overlay != .stop) return;
+        const choices = @min(inner.height, processes.signals.len);
+        const first = overlay.stop.choice -| (choices -| 1);
+        for (processes.signals[first..][0..choices], first..) |signal, i| {
+            const chosen = i == overlay.stop.choice;
+            const row = inner.child(.{ .y_off = @intCast(inner.height - choices + i - first), .height = 1 });
+            const style: vaxis.Cell.Style = if (chosen) .{ .fg = palette.selected_text, .bg = palette.highlight } else .{ .fg = palette.text };
+            row.fill(.{ .style = style });
+            table.text(row, 1, 0, row.width - 1, try std.fmt.allocPrint(arena, "{s:<9}  {s}", .{ signal.name, signal.description }), style);
+        }
     }
 
     fn drawPanel(self: *Dashboard, root: vaxis.Window, arena: std.mem.Allocator, snapshot: *const metrics.Snapshot, panel: Panel) !void {
@@ -326,17 +663,25 @@ const Dashboard = struct {
         const win = outer.child(.{ .border = .{ .where = .all, .glyphs = .single_square, .style = .{ .fg = color } } });
         const title = switch (panel) {
             .cpu => if (snapshot.load) |load| try std.fmt.allocPrint(arena, "CPU ─ {d:.2} {d:.2} {d:.2}", .{ load[0], load[1], load[2] }) else "CPU",
+            .battery => "Battery",
             .memory => "Memory",
-            .accelerators => "GPU / Neural Engine",
+            .accelerators => if (has_neural_engine) "GPU / Neural Engine" else "GPU",
             .temperatures => "Temperatures",
             .disks => "Disks",
             .network => "Network",
             .processes => "Processes",
         };
         borderLabel(outer, 1, title, color);
-        if (self.expanded and outer.width > 44) borderLabel(outer, outer.width - 19, "Esc to go back", color);
+        const title_end = 3 + outer.gwidth(title);
+        if (self.tab(panel)) |active| self.drawTabs(outer, title_end, panel, active.*, color);
+        if (self.expanded and outer.width > 60) borderLabel(outer, outer.width - 19, "Esc to go back", color);
+        if (self.frozen and (self.expanded or panel == .cpu)) {
+            const right: u16 = if (self.expanded and outer.width > 60) 38 else 20;
+            if (outer.width > title_end + right) borderLabel(outer, outer.width - right, "Frozen (f)", palette.swap);
+        }
         switch (panel) {
             .cpu => try self.drawCpu(win, arena, snapshot, focused),
+            .battery => try self.drawBattery(win, arena, snapshot.battery orelse return),
             .memory => {
                 const ram = if (snapshot.ram.total > 0 and win.width >= 27)
                     try std.fmt.allocPrint(arena, "RAM: {d:.0}%  {Bi:.1}/{Bi:.1}", .{ snapshot.sample.ram orelse 0, snapshot.ram.used, snapshot.ram.total })
@@ -345,26 +690,53 @@ const Dashboard = struct {
                 const swap = try label(arena, "Swap", snapshot.sample.swap);
                 const series = [_]chart.Series{ .{ .source = .ram, .color = palette.ram }, .{ .source = .swap, .color = palette.swap } };
                 const legends: []const []const u8 = if (snapshot.swap.total > 0 and win.height >= 6) &.{ ram, swap } else &.{ram};
-                try self.drawGraph(win, arena, &series, 100, "100%", legends);
+                try self.drawGraph(win, arena, panel, &series, 100, "100%", legends);
             },
             .accelerators => {
                 const gpu = try label(arena, "GPU", snapshot.sample.gpu);
                 const ane = try label(arena, "ANE BW", snapshot.sample.ane);
                 const series = [_]chart.Series{ .{ .source = .gpu, .color = palette.gpu }, .{ .source = .ane, .color = palette.ane } };
-                const legends: []const []const u8 = if (win.height >= 5) &.{ gpu, ane } else &.{try std.fmt.allocPrint(arena, "{s}  {s}", .{ gpu, ane })};
-                try self.drawGraph(win, arena, &series, 100, "100%", legends);
+                const legends: []const []const u8 = if (!has_neural_engine)
+                    &.{gpu}
+                else if (win.height >= 5)
+                    &.{ gpu, ane }
+                else
+                    &.{try std.fmt.allocPrint(arena, "{s}  {s}", .{ gpu, ane })};
+                try self.drawGraph(win, arena, panel, &series, 100, "100%", legends);
             },
             .network => {
                 const series = [_]chart.Series{ .{ .source = .rx, .color = palette.rx }, .{ .source = .tx, .color = palette.tx } };
-                const upper = self.history.peak(&series);
+                const upper = self.history.peak(&series, self.spans[@backingInt(panel)]);
                 const rx = try netLabel(arena, "RX", snapshot.sample.rx, snapshot.net_total[0]);
                 const tx = try netLabel(arena, "TX", snapshot.sample.tx, snapshot.net_total[1]);
                 const max = try bitRate(arena, upper);
                 const legend: []const []const u8 = if (win.height >= 4) &.{ rx, tx } else &.{};
-                try self.drawGraph(win, arena, &series, upper, max, legend);
+                try self.drawGraph(win, arena, panel, &series, upper, max, legend);
             },
-            .temperatures => if (snapshot.temps.len == 0) table.text(win, 0, 0, win.width, "No temperature sensors", dim) else try self.temps.draw(win, arena, palette, focused, &.{}),
-            .disks => if (snapshot.disks.len == 0) table.text(win, 0, 0, win.width, "No local disks", dim) else try self.disks.draw(win, arena, palette, focused, &.{}),
+            .temperatures => if (snapshot.temps.len == 0) {
+                table.text(win, 0, 0, win.width, "No temperature sensors", dim);
+            } else if (self.tab(panel).?.* == .graph) {
+                var series: [metrics.max_temps]chart.Series = undefined;
+                for (&series, 0..) |*line, i| line.* = .{ .source = .{ .temp = i }, .color = palette.cores[i % palette.cores.len] };
+                var hottest = snapshot.temps[0];
+                for (snapshot.temps) |row| if (row[1].celsius > hottest[1].celsius) {
+                    hottest = row;
+                };
+                const upper = @max(100, self.history.peak(&series, self.spans[@backingInt(panel)]));
+                const legend = try std.fmt.allocPrint(arena, "Hottest: {s} {d:.0}°C", .{ hottest[0].text, hottest[1].celsius });
+                try self.drawGraph(win, arena, panel, &series, upper, try std.fmt.allocPrint(arena, "{d:.0}°C", .{upper}), &.{});
+                table.text(win, 0, 0, win.width, legend, .{ .fg = palette.text });
+            } else try self.temps.draw(win, arena, palette, focused, &.{}),
+            .disks => if (self.tab(panel).?.* == .graph) {
+                const series = [_]chart.Series{ .{ .source = .read, .color = palette.rx }, .{ .source = .written, .color = palette.tx } };
+                const upper = self.history.peak(&series, self.spans[@backingInt(panel)]);
+                const read = try diskLabel(arena, "Read", snapshot.sample.read);
+                const written = try diskLabel(arena, "Write", snapshot.sample.written);
+                const legend: []const []const u8 = if (win.height >= 4) &.{ read, written } else &.{};
+                try self.drawGraph(win, arena, panel, &series, upper, try diskRate(arena, upper), legend);
+            } else if (snapshot.disks.len == 0) {
+                table.text(win, 0, 0, win.width, "No local disks", dim);
+            } else try self.disks.draw(win, arena, palette, focused, &.{}),
             .processes => if (snapshot.processes == null) table.text(win, 0, 0, win.width, "Process list unavailable", dim) else {
                 const search = self.searching or self.query_len > 0;
                 const list = win.child(.{ .height = win.height -| @intFromBool(search) });
@@ -397,17 +769,110 @@ const Dashboard = struct {
         series[snapshot.core_count] = .{ .source = .avg, .color = palette.avg };
         const n = snapshot.core_count;
         const shown = if (self.cpus.selected == 0) series[0 .. n + 1] else if (self.cpus.selected == 1) series[n .. n + 1] else series[self.cpus.selected - 2 ..][0..1];
-        try chart.draw(plot, arena, &self.history, shown, 100, "100%");
+        try chart.draw(plot, arena, &self.history, shown, self.spans[@backingInt(Panel.cpu)], 100, "100%");
         try self.cpus.draw(legend, arena, palette, focused or self.cpus.selected != 0, colors[0 .. n + 2]);
     }
 
-    fn drawGraph(self: *const Dashboard, win: vaxis.Window, arena: std.mem.Allocator, series: []const chart.Series, max: f64, top: []const u8, legends: []const []const u8) !void {
-        const legend_rows: u16 = @intCast(legends.len);
+    fn drawTabs(self: *Dashboard, outer: vaxis.Window, x: u16, panel: Panel, active: Tab, color: Color) void {
+        const names = [_][]const u8{ "List", if (panel == .disks) "Activity" else "Graph" };
+        const edges = &self.tab_edges[@backingInt(panel)];
+        var at = x;
+        for (names, std.enums.values(Tab), 0..) |name, value, i| {
+            edges[i] = @as(i32, outer.x_off) + at;
+            const width: u16 = @intCast(name.len);
+            if (at + width + 2 >= outer.width) break;
+            table.text(outer, at, 0, width, name, .{ .fg = color, .reverse = value == active });
+            outer.writeCell(at + width, 0, .{ .char = .{ .grapheme = " ", .width = 1 } });
+            at += width + 1;
+        }
+        edges[2] = @as(i32, outer.x_off) + at;
+    }
+
+    fn drawBattery(self: *const Dashboard, win: vaxis.Window, arena: std.mem.Allocator, battery: metrics.Battery) !void {
+        const palette = self.theme();
+        const percent = std.math.clamp(battery.percent, 0, 100);
+        const color: Color = .{ .index = if (percent < 15) 1 else if (percent < 40) 3 else 2 };
+        const number = try std.fmt.allocPrint(arena, "{d:.0}%", .{percent});
+        const width = win.width -| 6;
+        const filled: u16 = @intFromFloat(@round(@as(f64, @floatFromInt(width)) * percent / 100));
+        for (0..width) |x| table.text(win, @intCast(x), 0, 1, if (x < filled) "█" else "░", .{ .fg = color });
+        table.text(win, width + 1, 0, 5, number, .{ .fg = color, .bold = true });
+
+        var lines: std.ArrayList([]const u8) = .empty;
+        const state = switch (battery.state) {
+            .charging => "Charging",
+            .discharging => "On battery",
+            .full => "Full",
+            .idle => "Plugged in",
+            else => "Unknown state",
+        };
+        const flowing = battery.watts >= 0.05 and (battery.state == .charging or battery.state == .discharging);
+        try lines.append(arena, if (flowing) try std.fmt.allocPrint(arena, "{s} {d:.1}W", .{ state, battery.watts }) else state);
+        if (battery.seconds >= 0) try lines.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{
+            try table.formatSeconds(arena, @intCast(battery.seconds)), if (battery.state == .charging) "to full" else "left",
+        }));
+        if (battery.health >= 0) try lines.append(arena, try std.fmt.allocPrint(arena, "Health {d:.0}%", .{battery.health}));
+        for (lines.items, 1..) |line, y| table.text(win, 0, @intCast(y), win.width, line, .{ .fg = palette.text });
+    }
+
+    fn drawGraph(self: *const Dashboard, win: vaxis.Window, arena: std.mem.Allocator, panel: Panel, series: []const chart.Series, max: f64, top: []const u8, legends: []const []const u8) !void {
+        // The temperature graph writes its own legend.
+        const legend_rows: u16 = @intCast(if (panel == .temperatures) 1 else legends.len);
         const plot = win.child(.{ .y_off = legend_rows, .height = win.height -| legend_rows });
-        try chart.draw(plot, arena, &self.history, series, max, top);
+        try chart.draw(plot, arena, &self.history, series, self.spans[@backingInt(panel)], max, top);
         for (legends, series[0..legends.len], 0..) |text, s, i| table.text(win, 0, @intCast(i), win.width, text, .{ .fg = s.color });
     }
 };
+
+const has_neural_engine = builtin.os.tag == .macos;
+
+fn panelDirection(key: vaxis.Key) ?Direction {
+    const Key = vaxis.Key;
+    for ([_]vaxis.Key.Modifiers{ .{ .shift = true }, .{ .ctrl = true } }) |mods| {
+        for ([_]u21{ Key.left, Key.down, Key.up, Key.right }, std.enums.values(Direction)) |arrow, direction|
+            if (key.matches(arrow, mods)) return direction;
+    }
+    for ("HJKL", std.enums.values(Direction)) |letter, direction| if (key.matches(letter, .{})) return direction;
+    return null;
+}
+
+/// How far a key moves in a list, for the keys that every list shares.
+fn listMove(key: vaxis.Key, page: usize) ?isize {
+    const Key = vaxis.Key;
+    const size: isize = @intCast(@max(1, page));
+    const half: isize = @max(1, @divTrunc(size, 2));
+    if (key.matchesAny(&.{ 'j', Key.down }, .{})) return 1;
+    if (key.matchesAny(&.{ 'k', Key.up }, .{})) return -1;
+    if (key.matches(Key.page_down, .{})) return size;
+    if (key.matches(Key.page_up, .{})) return -size;
+    if (key.matches('d', .{ .ctrl = true })) return half;
+    if (key.matches('u', .{ .ctrl = true })) return -half;
+    if (key.matches(Key.home, .{})) return std.math.minInt(isize);
+    if (key.matches(Key.end, .{}) or key.matches('G', .{})) return std.math.maxInt(isize);
+    return null;
+}
+
+/// Splits text into lines that fit. Long commands have few spaces, so it breaks anywhere.
+fn wrap(arena: std.mem.Allocator, win: vaxis.Window, body: []const u8, width: u16) ![]const []const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
+    var paragraphs = std.mem.splitScalar(u8, body, '\n');
+    while (paragraphs.next()) |paragraph| {
+        var start: usize = 0;
+        var used: u16 = 0;
+        var graphemes = vaxis.unicode.graphemeIterator(paragraph);
+        while (graphemes.next()) |grapheme| {
+            const cells = win.gwidth(grapheme.bytes(paragraph));
+            if (used + cells > width) {
+                try lines.append(arena, paragraph[start..grapheme.start]);
+                start = grapheme.start;
+                used = 0;
+            }
+            used += cells;
+        }
+        try lines.append(arena, paragraph[start..]);
+    }
+    return lines.items;
+}
 
 fn borderLabel(win: vaxis.Window, x: u16, title: []const u8, color: Color) void {
     const text_width = @min(win.gwidth(title), win.width -| x -| 3);
@@ -432,18 +897,42 @@ fn bitRate(arena: std.mem.Allocator, bits: f64) ![]const u8 {
     return std.fmt.allocPrint(arena, "{d:.0}b/s", .{bits});
 }
 
+fn diskRate(arena: std.mem.Allocator, bytes: f64) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}/s", .{try table.formatBytes(arena, std.math.lossyCast(u64, bytes))});
+}
+
+fn diskLabel(arena: std.mem.Allocator, name: []const u8, rate: ?f64) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}: {s}", .{ name, if (rate) |bytes| try diskRate(arena, bytes) else "N/A" });
+}
+
 fn netLabel(arena: std.mem.Allocator, name: []const u8, rate: ?f64, total: u64) ![]const u8 {
     const speed = if (rate) |bits| try bitRate(arena, bits) else "N/A";
     return std.fmt.allocPrint(arena, "{s}: {s}   All: {s}", .{ name, speed, try table.formatBytes(arena, total) });
 }
 
 test "every dashboard cell belongs to one panel at minimum size" {
-    const rects = layout(64, 20);
-    for (0..20) |y| for (0..64) |x| {
-        var count: usize = 0;
-        for (rects) |r| count += @intFromBool(r.contains(@intCast(x), @intCast(y)));
-        try std.testing.expectEqual(1, count);
-    };
+    for ([_]bool{ false, true }) |battery| {
+        const rects = layout(64, 20, battery);
+        for (0..20) |y| for (0..64) |x| {
+            var count: usize = 0;
+            for (rects) |r| count += @intFromBool(r.contains(@intCast(x), @intCast(y)));
+            try std.testing.expectEqual(1, count);
+        };
+    }
+}
+
+test "direction keys reach every panel" {
+    const rects = layout(120, 40, true);
+    try std.testing.expectEqual(.battery, neighbor(rects, .cpu, .right).?);
+    try std.testing.expectEqual(.temperatures, neighbor(rects, .battery, .down).?);
+    try std.testing.expectEqual(.disks, neighbor(rects, .temperatures, .down).?);
+    try std.testing.expectEqual(.processes, neighbor(rects, .disks, .down).?);
+    try std.testing.expectEqual(.network, neighbor(rects, .processes, .left).?);
+    try std.testing.expectEqual(.memory, neighbor(rects, .network, .up).?);
+    try std.testing.expectEqual(.accelerators, neighbor(rects, .memory, .right).?);
+    try std.testing.expectEqual(null, neighbor(rects, .memory, .left));
+    try std.testing.expectEqual(.cpu, neighbor(rects, .memory, .up).?);
+    try std.testing.expectEqual(null, neighbor(layout(120, 40, false), .cpu, .right));
 }
 
 test "theme arguments" {
@@ -455,52 +944,183 @@ test "theme arguments" {
     try std.testing.expectEqual(Args.invalid, parseArgs(&.{"--theme"}));
 }
 
+/// A dashboard with made-up data, and a way to press keys and draw it.
+const TestDashboard = struct {
+    sampler: metrics.Sampler,
+    dashboard: Dashboard,
+    ctx: vxfw.EventContext,
+
+    fn init(self: *TestDashboard) !void {
+        const gpa = std.testing.allocator;
+        self.sampler = .init(gpa, std.testing.io);
+        self.dashboard = .init(gpa, &self.sampler, .auto, try .init(gpa));
+        self.ctx = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
+        const snapshot = try gpa.create(metrics.Snapshot);
+        snapshot.* = .{ .arena = .init(gpa), .sample = .{ .time = .{ .nanoseconds = 0 }, .avg = 50, .rx = 1000 }, .core_count = 4, .ram = .{ .used = 1, .total = 2 } };
+        errdefer snapshot.destroy();
+        const arena = snapshot.arena.allocator();
+        snapshot.battery = .{ .percent = 28, .watts = 24, .health = 98, .seconds = 12960, .state = .charging };
+        snapshot.temps = try arena.dupe(table.Row, &.{try arena.dupe(Value, &.{ .{ .text = "die" }, .{ .celsius = 50 } })});
+        snapshot.processes = try arena.dupe(processes.Process, &.{
+            .{ .pid = 1, .start = 1, .name = "init", .cpu = 1, .command = "/sbin/init" },
+            .{ .pid = 4000001, .parent = 1, .start = 2, .name = "Google Chrome", .cpu = 9, .command = "/opt/chrome --flag" },
+            .{ .pid = 4000002, .parent = 4000001, .start = 3, .name = "Café", .cpu = 5, .command = "cafe" },
+            .{ .pid = 4000003, .parent = 4000001, .start = 4, .name = "chrome_crashpad", .cpu = 0, .command = "crashpad" },
+        });
+        try self.dashboard.refresh(snapshot);
+    }
+
+    fn deinit(self: *TestDashboard) void {
+        self.dashboard.deinit();
+        self.sampler.deinit();
+        self.ctx.cmds.deinit(std.testing.allocator);
+    }
+
+    fn keys(self: *TestDashboard, text: []const u8) !void {
+        var characters = (try std.unicode.Utf8View.init(text)).iterator();
+        while (characters.nextCodepointSlice()) |bytes|
+            try self.dashboard.press(&self.ctx, .{ .codepoint = try std.unicode.utf8Decode(bytes), .text = bytes });
+    }
+
+    fn key(self: *TestDashboard, codepoint: u21, mods: vaxis.Key.Modifiers) !void {
+        try self.dashboard.press(&self.ctx, .{ .codepoint = codepoint, .mods = mods });
+    }
+
+    fn name(self: *TestDashboard, row: usize) []const u8 {
+        return self.dashboard.procs.rows[row][1].text;
+    }
+};
+
 test "an explicit theme overrides the detected background" {
-    var dashboard: Dashboard = .{ .sampler = undefined };
-    try std.testing.expectEqual(&Theme.dark, dashboard.theme());
-    dashboard.dark_background = false;
-    try std.testing.expectEqual(&Theme.light, dashboard.theme());
-    dashboard.mode = .dark;
-    try std.testing.expectEqual(&Theme.dark, dashboard.theme());
+    var t: TestDashboard = undefined;
+    try t.init();
+    defer t.deinit();
+    try std.testing.expectEqual(&Theme.dark, t.dashboard.theme());
+    t.dashboard.dark_background = false;
+    try std.testing.expectEqual(&Theme.light, t.dashboard.theme());
+    t.dashboard.mode = .dark;
+    try std.testing.expectEqual(&Theme.dark, t.dashboard.theme());
 }
 
 test "searching filters processes by name while typing" {
-    const names = [_][]const u8{ "Google Chrome", "launchd", "Café", "chrome_crashpad" };
-    var values: [names.len][3]Value = undefined;
-    var rows: [names.len]table.Row = undefined;
-    for (names, &values, &rows, 1..) |name, *value, *row, pid| {
-        value.* = .{ .{ .int = pid }, .{ .text = name }, .{ .percent = 0 } };
-        row.* = value;
+    var t: TestDashboard = undefined;
+    try t.init();
+    defer t.deinit();
+    t.dashboard.procs.selected = 3;
+    try t.keys("/CHROME");
+    try std.testing.expectEqual(2, t.dashboard.procs.rows.len);
+    try std.testing.expectEqual(0, t.dashboard.procs.selected);
+    try std.testing.expectEqualStrings("Google Chrome", t.name(0));
+    try std.testing.expectEqualStrings("chrome_crashpad", t.name(1));
+
+    try t.key('u', .{ .ctrl = true });
+    try std.testing.expectEqual(4, t.dashboard.procs.rows.len);
+    try t.keys("é");
+    try std.testing.expectEqual(1, t.dashboard.procs.rows.len);
+    try t.key(vaxis.Key.backspace, .{});
+    try std.testing.expectEqual(0, t.dashboard.query_len);
+
+    try t.keys(&@as([100]u8, @splat('q')));
+    try std.testing.expect(!t.ctx.quit);
+    try std.testing.expectEqual(0, t.dashboard.procs.rows.len);
+    // Nothing is selected, so these must not do anything.
+    try t.key(vaxis.Key.enter, .{});
+    try t.keys("ddwh ");
+    try std.testing.expect(!t.dashboard.searching and t.dashboard.query_len == 64 and t.dashboard.overlay == null);
+}
+
+test "process views react to their keys" {
+    var t: TestDashboard = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.keys("t");
+    try std.testing.expectEqualStrings("init", t.name(0));
+    try std.testing.expectEqualStrings("└─ Google Chrome", t.name(1));
+    try t.keys("jh");
+    try std.testing.expectEqual(2, t.dashboard.procs.rows.len);
+    try std.testing.expectEqualStrings("└─ + Google Chrome", t.name(1));
+    try t.keys(" ");
+    try std.testing.expectEqual(4, t.dashboard.procs.rows.len);
+    try t.keys("tP");
+    try std.testing.expectEqualStrings("/opt/chrome --flag", t.name(0));
+    try t.keys("PI");
+    try std.testing.expectEqualStrings("chrome_crashpad", t.name(0));
+    try t.keys("G");
+    try std.testing.expectEqual(3, t.dashboard.procs.selected);
+    try t.keys("gg");
+    try std.testing.expectEqual(0, t.dashboard.procs.selected);
+}
+
+test "stopping asks first and reports processes that are gone" {
+    var t: TestDashboard = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.keys("d");
+    try std.testing.expectEqual(null, t.dashboard.overlay);
+    // Another key in between starts over.
+    try t.keys("jd");
+    try std.testing.expectEqual(null, t.dashboard.overlay);
+    try t.keys("kdd");
+    const stop = t.dashboard.overlay.?.stop;
+    try std.testing.expectEqualStrings("Google Chrome (4000001)", stop.name);
+    try std.testing.expectEqual(1, stop.targets.len);
+    try t.key(vaxis.Key.escape, .{});
+    try std.testing.expectEqual(null, t.dashboard.overlay);
+    // No system has a process with this pid and start time.
+    try t.keys("dd");
+    try t.key(vaxis.Key.enter, .{});
+    try std.testing.expect(std.mem.endsWith(u8, t.dashboard.overlay.?.text.body, "It has already ended."));
+}
+
+test "tabs, zoom and freeze" {
+    var t: TestDashboard = undefined;
+    try t.init();
+    defer t.deinit();
+    t.dashboard.focus = .disks;
+    try t.keys("+");
+    try std.testing.expectEqual(60, t.dashboard.spans[@backingInt(Panel.disks)]);
+    try t.keys("l+++++");
+    try std.testing.expectEqual(chart.min_span, t.dashboard.spans[@backingInt(Panel.disks)]);
+    try t.keys(&@as([100]u8, @splat('-')));
+    try std.testing.expectEqual(chart.max_span, t.dashboard.spans[@backingInt(Panel.disks)]);
+    try t.keys("=h");
+    try std.testing.expectEqual(60, t.dashboard.spans[@backingInt(Panel.disks)]);
+    try std.testing.expect(t.dashboard.activeTable() != null);
+    try t.key(vaxis.Key.up, .{ .ctrl = true });
+    try std.testing.expectEqual(.temperatures, t.dashboard.focus);
+    try t.keys("f");
+    try std.testing.expect(t.dashboard.frozen);
+}
+
+test "every view draws at every size" {
+    var t: TestDashboard = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    vxfw.DrawContext.init(.unicode);
+    for ([_][]const u8{ "", "?", "\x1bdd", "\x1bt/x", "\x1b\x1bf", "e", "e" }, 0..) |text, step| {
+        for (text) |c| if (c == '\x1b') try t.key(vaxis.Key.escape, .{}) else try t.keys(&.{c});
+        if (step == 4) t.dashboard.tabs = @splat(.graph);
+        for (0..44) |h| for ([_]u16{ 0, 1, 2, 5, 11, 12, 20, 24, 40, 63, 64, 65, 80, 100, 160, 260 }) |w| for (panels) |panel| {
+            if (t.dashboard.expanded) t.dashboard.focus = panel else if (panel != .cpu) continue;
+            _ = arena.reset(.retain_capacity);
+            _ = try t.dashboard.widget().draw(.{
+                .arena = arena.allocator(),
+                .min = .{},
+                .max = .{ .width = w, .height = @intCast(h) },
+                .cell_size = .{},
+                .now = .{ .nanoseconds = 0 },
+            });
+        };
     }
-    var snapshot: metrics.Snapshot = .{ .arena = undefined, .sample = .{ .time = .{ .nanoseconds = 0 } }, .processes = &rows };
-    var dashboard: Dashboard = .{ .sampler = undefined, .snapshot = &snapshot, .searching = true };
-    dashboard.procs.selected = 3;
-
-    for ("CHROME") |*c| try std.testing.expect(dashboard.searchKey(.{ .codepoint = c.*, .text = c[0..1] }));
-    try std.testing.expectEqual(2, dashboard.procs.rows.len);
-    try std.testing.expectEqual(0, dashboard.procs.selected);
-    try std.testing.expectEqualStrings("Google Chrome", dashboard.procs.rows[0][1].text);
-    try std.testing.expectEqualStrings("chrome_crashpad", dashboard.procs.rows[1][1].text);
-
-    try std.testing.expect(dashboard.searchKey(.{ .codepoint = 'u', .mods = .{ .ctrl = true } }));
-    try std.testing.expectEqual(names.len, dashboard.procs.rows.len);
-
-    try std.testing.expect(dashboard.searchKey(.{ .codepoint = 'é', .text = "é" }));
-    try std.testing.expectEqual(1, dashboard.procs.rows.len);
-    try std.testing.expect(dashboard.searchKey(.{ .codepoint = vaxis.Key.backspace }));
-    try std.testing.expectEqual(0, dashboard.query_len);
-
-    for (0..100) |_| try std.testing.expect(dashboard.searchKey(.{ .codepoint = 'q', .text = "q" }));
-    try std.testing.expectEqual(0, dashboard.procs.rows.len);
-    try std.testing.expect(dashboard.searching);
-    try std.testing.expect(dashboard.searchKey(.{ .codepoint = vaxis.Key.enter }));
-    try std.testing.expect(!dashboard.searching and dashboard.query_len == 64);
 }
 
 test {
     _ = Theme;
     _ = chart;
     _ = metrics;
+    _ = processes;
     _ = table;
-    _ = @import("processes.zig");
+    _ = view;
 }

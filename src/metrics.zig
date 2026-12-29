@@ -1,13 +1,24 @@
 const std = @import("std");
 const processes = @import("processes.zig");
 const table = @import("table.zig");
+const Process = processes.Process;
 const Row = table.Row;
 const Value = table.Value;
 
-pub const max_cpus = 64;
+pub const max_cpus = 256;
+pub const max_temps = 64;
 
 const Temp = extern struct { name: [64]u8, celsius: f64 };
 const Disk = extern struct { name: [64]u8, mount: [256]u8, total: u64, free: u64, read: u64, written: u64, has_io: c_int };
+
+pub const Battery = extern struct {
+    /// Unknown numbers are negative.
+    percent: f64,
+    watts: f64,
+    health: f64,
+    seconds: i64,
+    state: enum(c_int) { unknown, charging, discharging, full, idle, _ },
+};
 
 extern fn ztop_cpus(ticks: *[max_cpus][4]u32, max: c_int) c_int;
 extern fn ztop_memory(used: *u64, total: *u64) c_int;
@@ -16,9 +27,10 @@ extern fn ztop_gpu() c_int;
 extern fn ztop_ane(active: *f64) c_int;
 extern fn ztop_temps(out: [*]Temp, max: c_int) c_int;
 extern fn ztop_disks(out: [*]Disk, max: c_int) c_int;
-extern fn ztop_process_io(pid: c_int, counters: *[3]u64) c_int;
+extern fn ztop_disk_total(bytes: *[2]u64) c_int;
+extern fn ztop_battery(out: *Battery) c_int;
 extern fn ztop_network(bytes: *[2]u64) c_int;
-extern fn getloadavg(loads: *[3]f64, count: c_int) c_int;
+extern fn ztop_load(loads: *[3]f64) c_int;
 
 pub const Capacity = struct {
     used: u64 = 0,
@@ -29,9 +41,9 @@ pub const Capacity = struct {
     }
 };
 
-pub const Source = union(enum) { avg, core: usize, ram, swap, gpu, ane, rx, tx };
+pub const Source = union(enum) { avg, core: usize, ram, swap, gpu, ane, rx, tx, read, written, temp: usize };
 
-/// One point in time on the graphs. Loads are percentages, network rates are bits per second.
+/// One point in time on the graphs. Loads are percentages, network rates are bits and disk rates bytes per second.
 pub const Sample = struct {
     time: std.Io.Timestamp,
     avg: ?f64 = null,
@@ -42,10 +54,15 @@ pub const Sample = struct {
     ane: ?f64 = null,
     rx: ?f64 = null,
     tx: ?f64 = null,
+    read: ?f64 = null,
+    written: ?f64 = null,
+    /// Each sensor keeps its place for as long as ztop runs.
+    temps: [max_temps]?f32 = @splat(null),
 
     pub fn get(self: *const Sample, source: Source) ?f64 {
         return switch (source) {
             .core => |i| self.cores[i] orelse return null,
+            .temp => |i| self.temps[i] orelse return null,
             inline else => |_, tag| @field(self, @tagName(tag)),
         };
     }
@@ -61,8 +78,9 @@ pub const Snapshot = struct {
     net_total: [2]u64 = .{ 0, 0 },
     temps: []Row = &.{},
     disks: []Row = &.{},
-    /// Null when `ps` failed.
-    processes: ?[]Row = null,
+    battery: ?Battery = null,
+    /// Null when the system didn't list them.
+    processes: ?[]Process = null,
 
     pub fn destroy(self: *Snapshot) void {
         const gpa = self.arena.child_allocator;
@@ -81,8 +99,13 @@ pub const Sampler = struct {
     previous_cores: usize = 0,
     previous_net: ?[2]u64 = null,
     previous_disks: std.StringHashMapUnmanaged([2]u64) = .empty,
-    previous_processes: std.AutoHashMapUnmanaged(u32, [3]u64) = .empty,
+    previous_disk_total: ?[2]u64 = null,
+    previous_processes: std.AutoHashMapUnmanaged(u32, Usage) = .empty,
+    previous_processes_time: std.Io.Timestamp = .{ .nanoseconds = 0 },
+    temp_places: std.StringHashMapUnmanaged(usize) = .empty,
     previous_arena: std.heap.ArenaAllocator,
+
+    const Usage = struct { start: u64, cpu_ns: u64, io: ?[2]u64 };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) Sampler {
         return .{ .gpa = gpa, .io = io, .previous_arena = .init(gpa) };
@@ -141,7 +164,7 @@ pub const Sampler = struct {
         snapshot.core_count = cores;
 
         var loads: [3]f64 = undefined;
-        if (getloadavg(&loads, 3) == 3) snapshot.load = loads;
+        if (ztop_load(&loads) != 0) snapshot.load = loads;
         if (ztop_memory(&snapshot.ram.used, &snapshot.ram.total) == 0) snapshot.ram = .{};
         if (ztop_swap(&snapshot.swap.used, &snapshot.swap.total) == 0) snapshot.swap = .{};
         sample.ram = snapshot.ram.percent();
@@ -162,9 +185,20 @@ pub const Sampler = struct {
             self.previous_net = net;
         } else self.previous_net = null;
 
-        snapshot.temps = try readTemps(arena);
+        var total: [2]u64 = undefined;
+        if (ztop_disk_total(&total) != 0) {
+            if (self.previous_disk_total) |before| {
+                if (rate(before[0], total[0], elapsed)) |bytes| sample.read = @floatFromInt(bytes);
+                if (rate(before[1], total[1], elapsed)) |bytes| sample.written = @floatFromInt(bytes);
+            }
+            self.previous_disk_total = total;
+        } else self.previous_disk_total = null;
+
+        var battery: Battery = undefined;
+        if (ztop_battery(&battery) != 0) snapshot.battery = battery;
+        snapshot.temps = try self.readTemps(arena, sample);
         snapshot.disks = try self.readDisks(arena, elapsed);
-        snapshot.processes = self.readProcesses(arena, elapsed, snapshot) catch |err| blk: {
+        snapshot.processes = self.readProcesses(arena, snapshot.core_count) catch |err| blk: {
             self.previous_processes.clearRetainingCapacity();
             switch (err) {
                 error.Canceled, error.OutOfMemory => |e| return e,
@@ -206,60 +240,62 @@ pub const Sampler = struct {
         return rows;
     }
 
-    fn readProcesses(self: *Sampler, arena: std.mem.Allocator, elapsed: i96, snapshot: *const Snapshot) ![]Row {
+    fn readTemps(self: *Sampler, arena: std.mem.Allocator, sample: *Sample) ![]Row {
+        const temps = try arena.alloc(Temp, max_temps);
+        const count: usize = @intCast(ztop_temps(temps.ptr, @intCast(temps.len)));
+        const rows = try arena.alloc(Row, count);
+        for (temps[0..count], rows) |*temp, *row| {
+            const name = try processes.clean(arena, std.mem.sliceTo(&temp.name, 0));
+            row.* = try arena.dupe(Value, &.{ .{ .text = name }, .{ .celsius = temp.celsius } });
+            const place = self.temp_places.get(name) orelse new: {
+                const place = self.temp_places.count();
+                const allocator = self.previous_arena.allocator();
+                if (place < max_temps) try self.temp_places.put(allocator, try allocator.dupe(u8, name), place);
+                break :new place;
+            };
+            if (place < max_temps) sample.temps[place] = @floatCast(temp.celsius);
+        }
+        return rows;
+    }
+
+    fn readProcesses(self: *Sampler, arena: std.mem.Allocator, core_count: usize) ![]Process {
+        const now: std.Io.Timestamp = .now(self.io, .awake);
+        const elapsed = self.previous_processes_time.durationTo(now).nanoseconds;
         const list = try processes.read(arena, self.io);
-        const rows = try arena.alloc(Row, list.len);
-        var seen: std.AutoHashMapUnmanaged(u32, [3]u64) = .empty;
+        var seen: std.AutoHashMapUnmanaged(u32, Usage) = .empty;
         errdefer seen.deinit(self.gpa);
-        for (list, rows) |process, *row| {
-            var io: [2]Value = .{ .none, .none };
-            var total: [2]Value = .{ .none, .none };
-            var now: [3]u64 = undefined;
-            if (ztop_process_io(@intCast(process.pid), &now) != 0) {
-                total = .{ .{ .bytes = now[0] }, .{ .bytes = now[1] } };
-                if (self.previous_processes.get(process.pid)) |before| {
-                    if (before[2] == now[2]) io = rates(before[0..2].*, now[0..2].*, elapsed);
-                }
-                try seen.put(self.gpa, process.pid, now);
-            }
-            row.* = try arena.dupe(Value, &.{
-                .{ .int = process.pid },
-                .{ .text = process.name },
-                .{ .percent = process.cpu / @as(f64, @floatFromInt(@max(1, snapshot.core_count))) },
-                .{ .percent = if (snapshot.ram.total == 0) 0 else ratio(process.rss, snapshot.ram.total) },
-                io[0],
-                io[1],
-                total[0],
-                total[1],
-                .{ .text = process.user },
-                .{ .text = process.state },
-            });
+        try seen.ensureTotalCapacity(self.gpa, @intCast(list.len));
+        for (list) |*process| {
+            const usage: Usage = .{ .start = process.start, .cpu_ns = process.cpu_ns, .io = process.io };
+            seen.putAssumeCapacity(process.pid, usage);
+            const before = self.previous_processes.get(process.pid) orelse continue;
+            if (before.start != usage.start) continue;
+            if (rate(before.cpu_ns, usage.cpu_ns, elapsed)) |busy|
+                process.cpu = @min(100, @as(f64, @floatFromInt(busy)) / std.time.ns_per_s * 100 / @as(f64, @floatFromInt(@max(1, core_count))));
+            if (before.io) |old| if (usage.io) |new| {
+                process.io_rate = .{ rate(old[0], new[0], elapsed), rate(old[1], new[1], elapsed) };
+            };
         }
         self.previous_processes.deinit(self.gpa);
         self.previous_processes = seen;
-        return rows;
+        self.previous_processes_time = now;
+        return list;
     }
 };
 
-fn readTemps(arena: std.mem.Allocator) ![]Row {
-    const temps = try arena.alloc(Temp, 128);
-    const count: usize = @intCast(ztop_temps(temps.ptr, @intCast(temps.len)));
-    const rows = try arena.alloc(Row, count);
-    for (temps[0..count], rows) |*temp, *row| row.* = try arena.dupe(Value, &.{
-        .{ .text = try processes.clean(arena, std.mem.sliceTo(&temp.name, 0)) },
-        .{ .celsius = temp.celsius },
-    });
-    return rows;
-}
-
-fn ratio(used: u64, total: u64) f64 {
+pub fn ratio(used: u64, total: u64) f64 {
     return @min(100, 100 * @as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(total)));
 }
 
 fn tickDelta(before: [4]u32, after: [4]u32) Capacity {
     var busy: u64 = 0;
-    for (before[0..3], after[0..3]) |a, b| busy += b -% a;
-    return .{ .used = busy, .total = busy + (after[3] -% before[3]) };
+    for (before[0..3], after[0..3]) |a, b| busy += ticksSince(a, b);
+    return .{ .used = busy, .total = busy + ticksSince(before[3], after[3]) };
+}
+
+/// Counters wrap, and Linux sometimes lowers one a little.
+fn ticksSince(before: u32, after: u32) u32 {
+    return @intCast(@max(0, @as(i32, @bitCast(after -% before))));
 }
 
 fn rate(before: u64, after: u64, elapsed: i96) ?u64 {
@@ -277,6 +313,7 @@ test "CPU load uses tick deltas, including wraparound" {
     try std.testing.expectEqual(40, tickDelta(.{ 8, 1, 0, 100 }, .{ 11, 2, 0, 106 }).percent());
     try std.testing.expectEqual(50, tickDelta(.{ 0xffffffff, 0, 0, 0 }, .{ 1, 0, 0, 2 }).percent());
     try std.testing.expectEqual(null, tickDelta(.{ 1, 0, 0, 0 }, .{ 1, 0, 0, 0 }).percent());
+    try std.testing.expectEqual(100, tickDelta(.{ 0, 0, 0, 5 }, .{ 4, 0, 0, 3 }).percent());
 }
 
 test "rates use elapsed time and drop reset counters" {
@@ -294,5 +331,15 @@ test "a live snapshot has sane values" {
     defer snapshot.destroy();
     try std.testing.expect(snapshot.core_count > 0);
     try std.testing.expect(snapshot.sample.avg != null and snapshot.sample.ram != null and snapshot.sample.rx != null);
-    try std.testing.expect(snapshot.disks.len > 0 and snapshot.processes.?.len > 1);
+    try std.testing.expect(snapshot.disks.len > 0 and snapshot.sample.read != null);
+
+    var found = false;
+    for (snapshot.processes.?) |process| {
+        if (process.pid != processes.self()) continue;
+        found = true;
+        try std.testing.expect(process.rss > 0 and process.virt > 0 and process.cpu != null and process.threads.? > 0);
+        try std.testing.expect(process.user != null and process.name.len > 0 and process.command.len >= process.name.len);
+        try std.testing.expect(process.uptime.? < 600 and process.io != null);
+    }
+    try std.testing.expect(found);
 }

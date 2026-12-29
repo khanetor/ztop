@@ -7,7 +7,8 @@ const Style = vaxis.Cell.Style;
 pub const Value = union(enum) {
     none,
     text: []const u8,
-    int: u64,
+    int: i64,
+    seconds: u64,
     bytes: u64,
     rate: u64,
     percent: f64,
@@ -20,6 +21,7 @@ pub const Value = union(enum) {
             .none => .eq,
             .text => |x| std.ascii.orderIgnoreCase(x, b.text),
             .int => |x| std.math.order(x, b.int),
+            .seconds => |x| std.math.order(x, b.seconds),
             .bytes => |x| std.math.order(x, b.bytes),
             .rate => |x| std.math.order(x, b.rate),
             .percent => |x| std.math.order(x, b.percent),
@@ -32,6 +34,7 @@ pub const Value = union(enum) {
             .none => "N/A",
             .text => |x| x,
             .int => |x| std.fmt.allocPrint(arena, "{d}", .{x}),
+            .seconds => |x| formatSeconds(arena, x),
             .bytes => |x| formatBytes(arena, x),
             .rate => |x| std.fmt.allocPrint(arena, "{s}/s", .{try formatBytes(arena, x)}),
             .percent => |x| std.fmt.allocPrint(arena, "{d:.1}%", .{x}),
@@ -48,6 +51,14 @@ pub fn formatBytes(arena: std.mem.Allocator, value: u64) ![]const u8 {
     var unit: usize = 0;
     while (scaled >= 999.95) : (unit += 1) scaled /= 1000;
     return std.fmt.allocPrint(arena, "{d:.1}{c}B", .{ scaled, units[unit] });
+}
+
+/// The two largest units of a duration.
+pub fn formatSeconds(arena: std.mem.Allocator, value: u64) ![]const u8 {
+    if (value < 60) return std.fmt.allocPrint(arena, "{d}s", .{value});
+    if (value < 60 * 60) return std.fmt.allocPrint(arena, "{d}m {d}s", .{ value / 60, value % 60 });
+    if (value < 24 * 60 * 60) return std.fmt.allocPrint(arena, "{d}h {d}m", .{ value / 3600, value / 60 % 60 });
+    return std.fmt.allocPrint(arena, "{d}d {d}h", .{ value / 86400, value / 3600 % 24 });
 }
 
 pub const Row = []const Value;
@@ -70,11 +81,19 @@ pub const Table = struct {
     visible: usize = 0,
     top: i32 = 0,
     body: i32 = 0,
-    starts: [12]i32 = @splat(std.math.maxInt(i32)),
+    starts: [16]i32 = @splat(std.math.maxInt(i32)),
 
     pub fn setRows(self: *Table, rows: []Row) void {
+        self.sortRows(rows);
+        self.setSortedRows(rows);
+    }
+
+    pub fn setSortedRows(self: *Table, rows: []Row) void {
         self.rows = rows;
         self.selected = @min(self.selected, rows.len -| 1);
+    }
+
+    pub fn sortRows(self: *const Table, rows: []Row) void {
         const column = self.sort orelse return;
         std.mem.sortUnstable(Row, rows, Sort{ .column = column, .descending = self.descending }, Sort.lessThan);
     }
@@ -208,6 +227,13 @@ test "sorting toggles direction, breaks ties on the first column and keeps unkno
     try std.testing.expectEqualSlices(Row, &.{ &b, &a, &c }, table.rows);
     table.sortBy(1);
     try std.testing.expectEqualSlices(Row, &.{ &b, &a, &c }, table.rows);
+}
+
+test "durations show their two largest units" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u64{ 5, 65, 3 * 3600 + 36 * 60, 50 * 3600 }, [_][]const u8{ "5s", "1m 5s", "3h 36m", "2d 2h" }) |value, expected|
+        try std.testing.expectEqualStrings(expected, try formatSeconds(arena.allocator(), value));
 }
 
 test "selection stays inside the rows" {

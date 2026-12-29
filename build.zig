@@ -3,7 +3,6 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    if (target.result.os.tag != .macos) @panic("ztop currently supports only macOS");
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
     const app = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -12,10 +11,15 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
     });
-    app.addCSourceFile(.{ .file = b.path("src/darwin.c") });
-    app.linkFramework("CoreFoundation", .{});
-    app.linkFramework("IOKit", .{});
-    app.linkSystemLibrary("IOReport", .{});
+    switch (target.result.os.tag) {
+        .macos => {
+            app.addCSourceFile(.{ .file = b.path("src/darwin.c") });
+            app.linkFramework("CoreFoundation", .{});
+            app.linkFramework("IOKit", .{});
+            app.linkSystemLibrary("IOReport", .{});
+        },
+        else => @panic("ztop currently supports only macOS"),
+    }
     const exe = b.addExecutable(.{ .name = "ztop", .root_module = app });
     b.installArtifact(exe);
 
