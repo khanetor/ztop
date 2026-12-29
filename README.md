@@ -56,3 +56,11 @@ No system needs `sudo`. Values that aren't available show as `N/A`.
 - Network totals leave out loopback. Traffic through a VPN or a bridge can count twice.
 - Linux lists filesystems on a `/dev` device, so not ZFS.
 - Windows reports memory that programs reserved. **Swap** is the part of it that doesn't fit in RAM.
+
+## License
+
+Copyright (C) 2026 Kha Nguyen
+
+ztop is free software under the [GNU General Public License, version 3](LICENSE) only (`GPL-3.0-only`). You can use, change and share it. If you distribute it or a changed version, you must offer the source code under the same license. It comes with no warranty.
+
+The programs include other open source software, listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

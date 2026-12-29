@@ -12,7 +12,9 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "LICENSE",
         "README.md",
+        "THIRD-PARTY-NOTICES.txt",
         "src",
     },
 }

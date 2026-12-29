@@ -46,7 +46,7 @@ jobs:
         if: runner.os == 'Windows'
         run: zig-out/bin/ztop.exe --help
       # A tar file keeps the program executable, which a plain upload doesn't.
-      - run: tar -czf ztop-${{ matrix.name }}.tar.gz -C zig-out/bin ztop${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: tar -czf ztop-${{ matrix.name }}.tar.gz -C zig-out/bin ztop${{ runner.os == 'Windows' && '.exe' || '' }} -C ../.. LICENSE THIRD-PARTY-NOTICES.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: ztop-${{ matrix.name }}.tar.gz
