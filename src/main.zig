@@ -2,6 +2,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const metrics = @import("metrics.zig");
+const processes = @import("processes.zig");
 
 pub const std_options: std.Options = .{ .log_level = .warn };
 
@@ -16,7 +17,8 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var app = try vxfw.App.init(init.io, init.gpa, init.environ_map, &buffer);
     defer app.deinit();
-    var dashboard: Dashboard = .{};
+    var dashboard: Dashboard = .{ .process_arena = .init(init.gpa) };
+    defer dashboard.process_arena.deinit();
     try app.run(dashboard.widget(), .{ .framerate = 30 });
 }
 
@@ -28,6 +30,10 @@ const Dashboard = struct {
     cpu: History = .{},
     gpu: History = .{},
     ram: History = .{},
+    process_arena: std.heap.ArenaAllocator,
+    process_list: ?[]processes.Process = null,
+    order: processes.Order = .cpu,
+    offset: usize = 0,
 
     fn widget(self: *Dashboard) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
@@ -41,11 +47,31 @@ const Dashboard = struct {
                 self.cpu.push(self.stats.cpu);
                 self.gpu.push(self.stats.gpu);
                 self.ram.push(if (self.stats.memory) |mem| mem.percent() else null);
+                _ = self.process_arena.reset(.retain_capacity);
+                self.process_list = processes.read(self.process_arena.allocator(), ctx.io) catch null;
+                if (self.process_list) |items| {
+                    processes.sort(items, self.order);
+                    self.offset = @min(self.offset, items.len -| 1);
+                }
                 try ctx.tick(1000, self.widget());
                 ctx.consumeAndRedraw();
             },
             .key_press => |key| {
-                if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) ctx.quit = true;
+                if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) {
+                    ctx.quit = true;
+                } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
+                    if (self.process_list) |items| self.offset = @min(self.offset + 1, items.len -| 1);
+                    ctx.consumeAndRedraw();
+                } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
+                    self.offset -|= 1;
+                    ctx.consumeAndRedraw();
+                } else {
+                    const order: processes.Order = if (key.matches('c', .{})) .cpu else if (key.matches('m', .{})) .ram else if (key.matches('p', .{})) .pid else return;
+                    self.order = order;
+                    self.offset = 0;
+                    if (self.process_list) |items| processes.sort(items, order);
+                    ctx.consumeAndRedraw();
+                }
             },
             else => {},
         }
@@ -58,13 +84,37 @@ const Dashboard = struct {
         const win = surface.window(ctx, &screen);
         if (win.height == 0) return surface;
         line(win, 0, 0, " ZTOP  /  SYSTEM MONITOR", accent);
-        if (win.height > 1) line(win, 0, win.height - 1, " q  Quit", muted);
+        if (win.height > 1) line(win, 0, win.height - 1, " q Quit   j/k Scroll   c CPU   m RAM   p PID", muted);
         if (win.height < 7) return surface;
 
         try metricLine(win, ctx.arena, 2, "CPU", self.stats.cpu, null, &self.cpu);
         try metricLine(win, ctx.arena, 3, "RAM", null, self.stats.memory, &self.ram);
         try metricLine(win, ctx.arena, 4, "GPU", self.stats.gpu, null, &self.gpu);
         try metricLine(win, ctx.arena, 5, "Disk", null, self.stats.disk, null);
+        if (win.height < 11) return surface;
+
+        const items = self.process_list orelse {
+            line(win, 1, 7, "Processes unavailable", muted);
+            return surface;
+        };
+        const title = try std.fmt.allocPrint(ctx.arena, "PROCESSES  /  {s}  /  {d}–{d} of {d}", .{
+            switch (self.order) {
+                .cpu => "CPU",
+                .ram => "RAM",
+                .pid => "PID",
+            },
+            self.offset + 1,
+            @min(self.offset + win.height - 10, items.len),
+            items.len,
+        });
+        line(win, 1, 7, title, accent);
+        line(win, 1, 8, "     PID    CPU%     RAM MiB   COMMAND", muted);
+        for (items[self.offset..][0..@min(win.height - 10, items.len - self.offset)], 9..) |item, row| {
+            const record = try std.fmt.allocPrint(ctx.arena, "{d:>8} {d:>7.1} {d:>11.1}   {s}", .{
+                item.pid, item.cpu, @as(f64, @floatFromInt(item.rss)) / 1024, item.name,
+            });
+            line(win, 1, @intCast(row), record, .{});
+        }
         return surface;
     }
 };
@@ -108,6 +158,7 @@ const History = struct {
 
 test {
     _ = metrics;
+    _ = processes;
 }
 
 test "history wraps at one minute" {
