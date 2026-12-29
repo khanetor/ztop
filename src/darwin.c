@@ -4,11 +4,11 @@
 #include <libproc.h>
 #include <mach/mach.h>
 #include <net/if.h>
-#include <net/route.h>
+#include <net/if_mib.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
 
 typedef const void *HIDRef;
@@ -260,30 +260,20 @@ int ztop_process_io(int pid, uint64_t counters[3]) {
 }
 
 int ztop_network(uint64_t bytes[2]) {
-    int mib[] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
-    size_t size = 0;
-    if (sysctl(mib, 6, NULL, &size, NULL, 0) != 0 || size == 0) return 0;
-    uint8_t *buffer = malloc(size);
-    if (!buffer) return 0;
-    int ok = sysctl(mib, 6, buffer, &size, NULL, 0) == 0;
+    int highest;
+    size_t size = sizeof(highest);
+    int count_mib[] = { CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_SYSTEM, IFMIB_IFCOUNT };
+    if (sysctl(count_mib, 5, &highest, &size, NULL, 0) != 0) return 0;
     bytes[0] = bytes[1] = 0;
-    for (size_t offset = 0; ok && offset < size;) {
-        uint16_t length;
-        const uint8_t *msg = buffer + offset;
-        if (size - offset < 4) { ok = 0; break; }
-        memcpy(&length, msg, sizeof(length));
-        if (length < 4 || length > size - offset) { ok = 0; break; }
-        if (msg[2] == RTM_VERSION && msg[3] == RTM_IFINFO2 && length >= sizeof(struct if_msghdr2)) {
-            struct if_msghdr2 iface;
-            memcpy(&iface, msg, sizeof(iface));
-            if (!(iface.ifm_flags & IFF_LOOPBACK)) {
-                // shortcut: VPN traffic can count twice, split the totals by interface when adding a network view.
-                bytes[0] += iface.ifm_data.ifi_ibytes;
-                bytes[1] += iface.ifm_data.ifi_obytes;
-            }
-        }
-        offset += length;
+    for (int i = 1; i <= highest; i++) {
+        // NET_RT_IFLIST2 is easier to list, but its counters wrap at 4 GiB.
+        struct ifmibdata iface;
+        int mib[] = { CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA, i, IFDATA_GENERAL };
+        size = sizeof(iface);
+        if (sysctl(mib, 6, &iface, &size, NULL, 0) != 0 || (iface.ifmd_flags & IFF_LOOPBACK)) continue;
+        // shortcut: VPN traffic can count twice, split the totals by interface when adding a network view.
+        bytes[0] += iface.ifmd_data.ifi_ibytes;
+        bytes[1] += iface.ifmd_data.ifi_obytes;
     }
-    free(buffer);
-    return ok;
+    return 1;
 }
