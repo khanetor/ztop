@@ -8,9 +8,9 @@ pub const Process = struct {
     parent: u32 = 0,
     /// Tells a process apart from an earlier one with the same pid.
     start: u64 = 0,
-    cpu_ns: u64 = 0,
-    rss: u64 = 0,
-    virt: u64 = 0,
+    cpu_ns: ?u64 = null,
+    rss: ?u64 = null,
+    virt: ?u64 = null,
     priority: ?i32 = null,
     threads: ?u32 = null,
     uptime: ?u64 = null,
@@ -86,7 +86,6 @@ fn number(comptime T: type, text: ?[]const u8) ?T {
     return std.fmt.parseInt(T, text orelse return null, 10) catch null;
 }
 
-/// The state letters of `ps` and Linux.
 pub fn stateName(letter: u8) []const u8 {
     return switch (letter) {
         'R' => "Running",

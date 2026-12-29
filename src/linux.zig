@@ -40,7 +40,6 @@ fn number(text: ?[]const u8) ?u64 {
     return std.fmt.parseInt(u64, text orelse return null, 10) catch null;
 }
 
-/// The names in a directory.
 fn list(arena: Allocator, io: Io, path: []const u8) Error![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     const dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| return if (err == error.Canceled) error.Canceled else &.{};
@@ -51,27 +50,27 @@ fn list(arena: Allocator, io: Io, path: []const u8) Error![]const []const u8 {
     return names.items;
 }
 
-pub fn cpus(io: Io, out: *[platform.max_cpus]platform.Ticks) Io.Cancelable!usize {
+pub fn cpus(io: Io, out: *[platform.max_cpus]platform.Ticks) Io.Cancelable!platform.Cores {
     var buffer: [64 * 1024]u8 = undefined;
-    return parseCpus(try read(io, &buffer, "/proc/stat", .{}) orelse return 0, out);
+    return parseCpus(try read(io, &buffer, "/proc/stat", .{}) orelse return .{}, out);
 }
 
-fn parseCpus(text: []const u8, out: *[platform.max_cpus]platform.Ticks) usize {
+fn parseCpus(text: []const u8, out: []platform.Ticks) platform.Cores {
     var count: usize = 0;
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "cpu") or count == out.len) break;
-        // The first line adds up all cores.
+        if (!std.mem.startsWith(u8, line, "cpu")) break;
         if (line.len < 4 or !std.ascii.isDigit(line[3])) continue;
+        defer count += 1;
+        if (count >= out.len) continue;
         var fields = std.mem.tokenizeScalar(u8, line, ' ');
         _ = fields.next();
         var times: [8]u64 = @splat(0);
         for (&times) |*time| time.* = number(fields.next()) orelse break;
         const user, const nice, const system, const idle, const wait, const irq, const softirq, const steal = times;
         out[count] = .{ @truncate(user), @truncate(system + irq + softirq + steal), @truncate(nice), @truncate(idle + wait) };
-        count += 1;
     }
-    return count;
+    return .{ .measured = @min(count, out.len), .total = count };
 }
 
 pub fn load(io: Io) Io.Cancelable!?[3]f64 {
@@ -397,7 +396,8 @@ fn userName(arena: Allocator, users: *std.AutoHashMapUnmanaged(linux.uid_t, []co
 test "CPU lines add up kinds of work and skip the total" {
     var ticks: [platform.max_cpus]platform.Ticks = undefined;
     const text = "cpu  9 9 9 9 9 9 9 9 0 0\ncpu0 1 2 3 4 5 6 7 8 0 0\ncpu1 10 0 0 90\nintr 5\ncpu9 1 1 1 1\n";
-    try std.testing.expectEqual(2, parseCpus(text, &ticks));
+    try std.testing.expectEqual(platform.Cores{ .measured = 2, .total = 2 }, parseCpus(text, &ticks));
+    try std.testing.expectEqual(platform.Cores{ .measured = 1, .total = 2 }, parseCpus(text, ticks[0..1]));
     try std.testing.expectEqual(platform.Ticks{ 1, 24, 2, 9 }, ticks[0]);
     try std.testing.expectEqual(platform.Ticks{ 10, 0, 0, 90 }, ticks[1]);
 }

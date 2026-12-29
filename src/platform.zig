@@ -16,6 +16,9 @@ pub const has_neural_engine = builtin.os.tag == .macos;
 pub const max_cpus = 256;
 pub const max_temps = 64;
 
+/// How many cores `cpus` measured, and how many the system has.
+pub const Cores = struct { measured: usize = 0, total: usize = 0 };
+
 /// Time that a core spent on user, system, low-priority and no work, in any unit. The counters may wrap.
 pub const Ticks = [4]u32;
 

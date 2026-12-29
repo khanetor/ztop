@@ -39,7 +39,6 @@ pub const columns = [_]table.Column{
 };
 const name_column = 1;
 
-/// The columns with titles that fit the options.
 pub fn columnsFor(options: Options) [columns.len]table.Column {
     var result = columns;
     if (options.mode == .group) {
@@ -64,8 +63,8 @@ pub const Entry = struct {
         const p = &self.process;
         self.count += 1;
         p.cpu = sum(f64, p.cpu, other.cpu);
-        p.rss +|= other.rss;
-        p.virt +|= other.virt;
+        p.rss = sum(u64, p.rss, other.rss);
+        p.virt = sum(u64, p.virt, other.virt);
         p.threads = sum(u32, p.threads, other.threads);
         for (&p.io_rate, other.io_rate) |*a, b| a.* = sum(u64, a.*, b);
         if (p.io) |*a| {
@@ -122,7 +121,7 @@ fn rowValues(entry: *const Entry, index: usize, options: Options) Values {
         .{ .int = if (grouped) entry.count else p.pid },
         .{ .text = text(p, options) },
         if (p.cpu) |cpu| .{ .percent = cpu } else .none,
-        if (options.memory_as_bytes) .{ .bytes = p.rss } else if (options.memory_total == 0) .none else .{ .percent = metrics.ratio(p.rss, options.memory_total) },
+        if (p.rss) |rss| if (options.memory_as_bytes) .{ .bytes = rss } else if (options.memory_total == 0) .none else .{ .percent = metrics.ratio(rss, options.memory_total) } else .none,
         if (p.io_rate[0]) |x| .{ .rate = x } else .none,
         if (p.io_rate[1]) |x| .{ .rate = x } else .none,
         if (p.io) |io| .{ .bytes = io[0] } else .none,
@@ -131,7 +130,7 @@ fn rowValues(entry: *const Entry, index: usize, options: Options) Values {
         if (p.state) |x| .{ .text = x } else .none,
         if (p.uptime) |x| .{ .seconds = x } else .none,
         if (p.threads) |x| .{ .int = x } else .none,
-        if (p.virt > 0) .{ .bytes = p.virt } else .none,
+        if (p.virt) |x| .{ .bytes = x } else .none,
         if (p.priority) |x| .{ .int = x } else .none,
         .{ .int = @intCast(index) },
     };

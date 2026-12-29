@@ -28,11 +28,11 @@ fn path(buffer: *[32:0]u16, comptime format: []const u8, args: anytype) [*:0]con
     return buffer;
 }
 
-pub fn cpus(_: Io, out: *[platform.max_cpus]platform.Ticks) Io.Cancelable!usize {
-    // shortcut: covers one processor group of 64 threads, use NtQuerySystemInformationEx for bigger machines.
+pub fn cpus(_: Io, out: *[platform.max_cpus]platform.Ticks) Io.Cancelable!platform.Cores {
+    // shortcut: measures one processor group of 64 threads, use NtQuerySystemInformationEx for bigger machines.
     var cores: [64]c.SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION = undefined;
     var size: c.ULONG = 0;
-    if (c.NtQuerySystemInformation(c.SystemProcessorPerformanceInformation, &cores, @sizeOf(@TypeOf(cores)), &size) != 0) return 0;
+    if (c.NtQuerySystemInformation(c.SystemProcessorPerformanceInformation, &cores, @sizeOf(@TypeOf(cores)), &size) != 0) return .{};
     const count = @min(size / @sizeOf(c.SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION), cores.len);
     for (cores[0..count], out[0..count]) |core, *ticks| {
         // In milliseconds. Kernel time includes idle time.
@@ -41,7 +41,7 @@ pub fn cpus(_: Io, out: *[platform.max_cpus]platform.Ticks) Io.Cancelable!usize 
         const idle: u64 = @intCast(core.IdleTime.QuadPart);
         ticks.* = .{ @truncate(user / 10_000), @truncate((kernel -| idle) / 10_000), 0, @truncate(idle / 10_000) };
     }
-    return count;
+    return .{ .measured = count, .total = @max(count, c.GetActiveProcessorCount(c.ALL_PROCESSOR_GROUPS)) };
 }
 
 pub fn load(_: Io) Io.Cancelable!?[3]f64 {
@@ -56,13 +56,20 @@ pub fn memory(_: Io) Io.Cancelable!?platform.Capacity {
 }
 
 pub fn swap(_: Io) Io.Cancelable!?platform.Capacity {
-    var info: c.PERFORMANCE_INFORMATION = undefined;
-    if (c.K32GetPerformanceInfo(&info, @sizeOf(c.PERFORMANCE_INFORMATION)) == 0 or info.CommitLimit <= info.PhysicalTotal) return null;
-    // Windows reports committed memory. What doesn't fit in RAM is the best estimate of the page file's use.
-    return .{
-        .used = (info.CommitTotal -| info.PhysicalTotal) * info.PageSize,
-        .total = (info.CommitLimit - info.PhysicalTotal) * info.PageSize,
-    };
+    const page_file_class = 18;
+    var buffer: [8 * 1024]u8 align(@alignOf(c.SYSTEM_PAGEFILE_INFORMATION)) = undefined;
+    var size: c.ULONG = 0;
+    if (c.NtQuerySystemInformation(page_file_class, &buffer, buffer.len, &size) != 0) return null;
+    var result: platform.Capacity = .{};
+    var at: usize = 0;
+    while (at + @sizeOf(c.SYSTEM_PAGEFILE_INFORMATION) <= size) {
+        const file: *const c.SYSTEM_PAGEFILE_INFORMATION = @ptrCast(@alignCast(&buffer[at]));
+        result.used += @as(u64, file.TotalUsed) * std.heap.pageSize();
+        result.total += @as(u64, file.CurrentSize) * std.heap.pageSize();
+        if (file.NextEntryOffset == 0) break;
+        at += file.NextEntryOffset;
+    }
+    return result;
 }
 
 pub fn gpu(_: Io) Io.Cancelable!?f64 {
@@ -73,7 +80,6 @@ pub fn temps(_: Allocator, _: Io) Error![]platform.Temp {
     return &.{};
 }
 
-/// Bytes read from and written to a drive or disk.
 fn deviceIo(name: [*:0]const u16) ?[2]u64 {
     const device = c.CreateFileW(name, 0, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, null, c.OPEN_EXISTING, 0, null);
     if (device == invalid_handle) return null;

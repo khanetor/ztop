@@ -113,8 +113,8 @@ const Event = union(enum) {
     winsize: vaxis.Winsize,
     color_report: vaxis.Color.Report,
     color_scheme: vaxis.Color.Scheme,
-    /// The sampler has new data.
     snapshot,
+    no_snapshot,
 };
 const Loop = vaxis.Loop(Event);
 
@@ -313,6 +313,8 @@ const Dashboard = struct {
     snapshot: ?*metrics.Snapshot = null,
     history: chart.History,
     frozen: bool = false,
+    /// The last snapshot failed, so the screen shows older values.
+    stale: bool = false,
     focus: Panel = .processes,
     expanded: bool = false,
     size: [2]u16 = .{ 0, 0 },
@@ -383,6 +385,7 @@ const Dashboard = struct {
     fn refresh(self: *Dashboard, snapshot: *metrics.Snapshot) !void {
         if (self.snapshot) |previous| previous.destroy();
         self.snapshot = snapshot;
+        self.stale = false;
         self.history.push(snapshot.sample);
         self.history.end = snapshot.sample.time;
         if (snapshot.battery == null and self.focus == .battery) self.focus = .processes;
@@ -408,7 +411,7 @@ const Dashboard = struct {
             .query = self.query_buffer[0..self.query_len],
             .full_command = self.full_command,
             .memory_as_bytes = self.memory_as_bytes,
-            .memory_total = snapshot.ram.total,
+            .memory_total = if (snapshot.ram) |ram| ram.total else 0,
             .folded = &self.folded,
         };
         self.proc_columns = view.columnsFor(options);
@@ -469,6 +472,10 @@ const Dashboard = struct {
                     return snapshot.destroy();
                 }
                 try self.refresh(snapshot);
+                self.redraw = true;
+            },
+            .no_snapshot => {
+                self.stale = true;
                 self.redraw = true;
             },
             .key_press => |key| {
@@ -781,21 +788,21 @@ const Dashboard = struct {
         const title_end = 3 + outer.gwidth(title);
         if (self.tab(panel)) |active| self.drawTabs(outer, title_end, panel, active.*, color);
         if (self.expanded and outer.width > 60) borderLabel(outer, outer.width - 19, "Esc to go back", color);
-        if (self.frozen and (self.expanded or panel == .cpu)) {
+        if ((self.frozen or self.stale) and (self.expanded or panel == .cpu)) {
             const right: u16 = if (self.expanded and outer.width > 60) 38 else 20;
-            if (outer.width > title_end + right) borderLabel(outer, outer.width - right, "Frozen (f)", palette.swap);
+            if (outer.width > title_end + right) borderLabel(outer, outer.width - right, if (self.frozen) "Frozen (f)" else "Out of memory", palette.swap);
         }
         switch (panel) {
             .cpu => try self.drawCpu(win, arena, snapshot, focused),
             .battery => try self.drawBattery(win, arena, snapshot.battery orelse return),
             .memory => {
-                const ram = if (snapshot.ram.total > 0 and win.width >= 27)
-                    try std.fmt.allocPrint(arena, "RAM: {d:.0}%  {Bi:.1}/{Bi:.1}", .{ snapshot.sample.ram orelse 0, snapshot.ram.used, snapshot.ram.total })
+                const ram = if (snapshot.ram != null and win.width >= 27)
+                    try std.fmt.allocPrint(arena, "RAM: {d:.0}%  {Bi:.1}/{Bi:.1}", .{ snapshot.sample.ram orelse 0, snapshot.ram.?.used, snapshot.ram.?.total })
                 else
                     try label(arena, "RAM", snapshot.sample.ram);
                 const swap = try label(arena, "Swap", snapshot.sample.swap);
                 const series = [_]chart.Series{ .{ .source = .ram, .color = palette.ram }, .{ .source = .swap, .color = palette.swap } };
-                const legends: []const []const u8 = if (snapshot.swap.total > 0 and win.height >= 6) &.{ ram, swap } else &.{ram};
+                const legends: []const []const u8 = if (snapshot.sample.swap != null and win.height >= 6) &.{ ram, swap } else &.{ram};
                 try self.drawGraph(win, arena, panel, &series, 100, "100%", legends);
             },
             .accelerators => {
@@ -813,8 +820,8 @@ const Dashboard = struct {
             .network => {
                 const series = [_]chart.Series{ .{ .source = .rx, .color = palette.rx }, .{ .source = .tx, .color = palette.tx } };
                 const upper = self.history.peak(&series, self.spans[@backingInt(panel)]);
-                const rx = try netLabel(arena, "RX", snapshot.sample.rx, snapshot.net_total[0]);
-                const tx = try netLabel(arena, "TX", snapshot.sample.tx, snapshot.net_total[1]);
+                const rx = try netLabel(arena, "RX", snapshot.sample.rx, if (snapshot.net_total) |total| total[0] else null);
+                const tx = try netLabel(arena, "TX", snapshot.sample.tx, if (snapshot.net_total) |total| total[1] else null);
                 const max = try bitRate(arena, upper);
                 const legend: []const []const u8 = if (win.height >= 4) &.{ rx, tx } else &.{};
                 try self.drawGraph(win, arena, panel, &series, upper, max, legend);
@@ -1009,9 +1016,9 @@ fn diskLabel(arena: std.mem.Allocator, name: []const u8, rate: ?f64) ![]const u8
     return std.fmt.allocPrint(arena, "{s}: {s}", .{ name, if (rate) |bytes| try diskRate(arena, bytes) else "N/A" });
 }
 
-fn netLabel(arena: std.mem.Allocator, name: []const u8, rate: ?f64, total: u64) ![]const u8 {
+fn netLabel(arena: std.mem.Allocator, name: []const u8, rate: ?f64, total: ?u64) ![]const u8 {
     const speed = if (rate) |bits| try bitRate(arena, bits) else "N/A";
-    return std.fmt.allocPrint(arena, "{s}: {s}   All: {s}", .{ name, speed, try table.formatBytes(arena, total) });
+    return std.fmt.allocPrint(arena, "{s}: {s}   All: {s}", .{ name, speed, if (total) |bytes| try table.formatBytes(arena, bytes) else "N/A" });
 }
 
 test "every dashboard cell belongs to one panel at minimum size" {

@@ -4,9 +4,8 @@ const std = @import("std");
 const metrics = @import("metrics.zig");
 const Process = @import("processes.zig").Process;
 const Snapshot = metrics.Snapshot;
-
-pub const Part = enum { cpu, memory, gpu, temperatures, disks, network, battery, processes };
-pub const Parts = std.EnumSet(Part);
+pub const Part = metrics.Part;
+pub const Parts = metrics.Parts;
 
 /// How many processes each list has. All of them would be too much for an AI agent to read.
 const top_count = 10;
@@ -25,9 +24,12 @@ pub fn parseFilter(text: []const u8) union(enum) { parts: Parts, unknown: []cons
 pub fn run(gpa: std.mem.Allocator, io: std.Io, parts: Parts, writer: *std.Io.Writer) !void {
     var sampler: metrics.Sampler = .init(gpa, io);
     defer sampler.deinit();
-    // Loads and rates are the difference between two moments.
-    (try sampler.collect(.now(io, .awake))).destroy();
-    try io.sleep(.fromMilliseconds(1000), .awake);
+    sampler.parts = parts.intersectWith(metrics.compared);
+    if (sampler.parts.count() > 0) {
+        (try sampler.collect(.now(io, .awake))).destroy();
+        try io.sleep(.fromMilliseconds(1000), .awake);
+    }
+    sampler.parts = parts;
     const snapshot = try sampler.collect(.now(io, .awake));
     defer snapshot.destroy();
     try print(snapshot, parts, writer);
@@ -53,12 +55,12 @@ fn print(snapshot: *Snapshot, parts: Parts, writer: *std.Io.Writer) !void {
             },
             .memory => try json.write(.{
                 .percent = short(sample.ram),
-                .used_bytes = snapshot.ram.used,
-                .total_bytes = snapshot.ram.total,
-                .swap_used_bytes = snapshot.swap.used,
-                .swap_total_bytes = snapshot.swap.total,
+                .used_bytes = if (snapshot.ram) |ram| ram.used else null,
+                .total_bytes = if (snapshot.ram) |ram| ram.total else null,
+                .swap_used_bytes = if (snapshot.swap) |swap| swap.used else null,
+                .swap_total_bytes = if (snapshot.swap) |swap| swap.total else null,
             }),
-            .gpu => try json.write(.{ .percent = short(sample.gpu), .neural_engine_active_percent = short(sample.ane) }),
+            .gpu => try json.write(.{ .percent = short(sample.gpu), .neural_engine_bandwidth_active_percent = short(sample.ane) }),
             .temperatures => {
                 try json.beginArray();
                 for (snapshot.temps) |row| try json.write(.{ .sensor = row[0].text, .celsius = short(row[1].celsius) });
@@ -86,8 +88,8 @@ fn print(snapshot: *Snapshot, parts: Parts, writer: *std.Io.Writer) !void {
             .network => try json.write(.{
                 .received_bytes_per_second = whole(sample.rx, 8),
                 .sent_bytes_per_second = whole(sample.tx, 8),
-                .received_bytes = snapshot.net_total[0],
-                .sent_bytes = snapshot.net_total[1],
+                .received_bytes = if (snapshot.net_total) |total| total[0] else null,
+                .sent_bytes = if (snapshot.net_total) |total| total[1] else null,
             }),
             .battery => if (snapshot.battery) |battery| try json.write(.{
                 .percent = short(battery.percent),
@@ -132,9 +134,13 @@ const Order = enum {
 
     fn before(order: Order, a: Process, b: Process) bool {
         return switch (order) {
-            .cpu => (a.cpu orelse -1) > (b.cpu orelse -1),
-            .memory => a.rss > b.rss,
+            .cpu => more(a.cpu, b.cpu),
+            .memory => more(a.rss, b.rss),
         };
+    }
+
+    fn more(a: anytype, b: @TypeOf(a)) bool {
+        return (a orelse return false) > (b orelse return true);
     }
 };
 
@@ -160,7 +166,7 @@ test "headless prints valid JSON with only the wanted parts" {
     defer snapshot.destroy();
     snapshot.sample.cores[1] = 50;
     const list = try snapshot.arena.allocator().alloc(Process, 30);
-    for (list, 0..) |*process, i| process.* = .{ .pid = @intCast(i), .name = "a \"quoted\" name", .command = "--password=x", .cpu = if (i == 0) null else @floatFromInt(i), .rss = 100 - i };
+    for (list, 0..) |*process, i| process.* = .{ .pid = @intCast(i), .name = "a \"quoted\" name", .command = "--password=x", .cpu = if (i == 0) null else @floatFromInt(i), .rss = if (i == 1) null else 100 - i };
     snapshot.processes = list;
 
     var output: std.Io.Writer.Allocating = .init(gpa);
@@ -179,9 +185,11 @@ test "headless prints valid JSON with only the wanted parts" {
     try std.testing.expectEqual(30, processes.get("count").?.integer);
     try std.testing.expectEqual(top_count, processes.get("top_cpu").?.array.items.len);
     try std.testing.expectEqual(29, processes.get("top_cpu").?.array.items[0].object.get("pid").?.integer);
-    try std.testing.expectEqual(0, processes.get("top_memory").?.array.items[0].object.get("pid").?.integer);
+    const top_memory = processes.get("top_memory").?.array.items;
+    try std.testing.expectEqual(0, top_memory[0].object.get("pid").?.integer);
+    try std.testing.expectEqual(2, top_memory[1].object.get("pid").?.integer);
 
     output.clearRetainingCapacity();
     try print(snapshot, .initOne(.memory), &output.writer);
-    try std.testing.expectEqualStrings("{\"memory\":{\"percent\":null,\"used_bytes\":1,\"total_bytes\":4,\"swap_used_bytes\":0,\"swap_total_bytes\":0}}\n", output.written());
+    try std.testing.expectEqualStrings("{\"memory\":{\"percent\":null,\"used_bytes\":1,\"total_bytes\":4,\"swap_used_bytes\":null,\"swap_total_bytes\":null}}\n", output.written());
 }

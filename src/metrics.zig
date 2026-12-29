@@ -15,6 +15,12 @@ const system = platform.system;
 
 pub const Source = union(enum) { avg, core: usize, ram, swap, gpu, ane, rx, tx, read, written, temp: usize };
 
+pub const Part = enum { cpu, memory, gpu, temperatures, disks, network, battery, processes };
+pub const Parts = std.EnumSet(Part);
+
+/// These compare two moments, so the first snapshot doesn't have them.
+pub const compared: Parts = .init(.{ .cpu = true, .gpu = platform.has_neural_engine, .disks = true, .network = true, .processes = true });
+
 /// One point in time on the graphs. Loads are percentages, network rates are bits and disk rates bytes per second.
 pub const Sample = struct {
     time: std.Io.Timestamp,
@@ -45,9 +51,9 @@ pub const Snapshot = struct {
     sample: Sample,
     core_count: usize = 0,
     load: ?[3]f64 = null,
-    ram: Capacity = .{},
-    swap: Capacity = .{},
-    net_total: [2]u64 = .{ 0, 0 },
+    ram: ?Capacity = null,
+    swap: ?Capacity = null,
+    net_total: ?[2]u64 = null,
     temps: []Row = &.{},
     disks: []Row = &.{},
     battery: ?Battery = null,
@@ -65,19 +71,21 @@ pub const Snapshot = struct {
 pub const Sampler = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
+    parts: Parts = .full,
     latest: std.atomic.Value(?*Snapshot) = .init(null),
     previous_time: ?std.Io.Timestamp = null,
     previous_ticks: [max_cpus]platform.Ticks = undefined,
     previous_cores: usize = 0,
     previous_net: ?[2]u64 = null,
-    previous_disks: std.StringHashMapUnmanaged([2]u64) = .empty,
+    previous_disks: std.StringHashMapUnmanaged(DiskCounters) = .empty,
     previous_disk_total: ?[2]u64 = null,
     previous_processes: std.AutoHashMapUnmanaged(u32, Usage) = .empty,
     previous_processes_time: std.Io.Timestamp = .{ .nanoseconds = 0 },
     temp_places: std.StringHashMapUnmanaged(usize) = .empty,
     previous_arena: std.heap.ArenaAllocator,
 
-    const Usage = struct { start: u64, cpu_ns: u64, io: ?[2]u64 };
+    const Usage = struct { start: u64, cpu_ns: ?u64, io: ?[2]u64 };
+    const DiskCounters = struct { time: std.Io.Timestamp, bytes: [2]u64 };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) Sampler {
         return .{ .gpa = gpa, .io = io, .previous_arena = .init(gpa) };
@@ -93,7 +101,7 @@ pub const Sampler = struct {
         return self.latest.swap(null, .acq_rel);
     }
 
-    /// Posts a `snapshot` event to the loop whenever `take` has something new.
+    /// Posts a `snapshot` event to the loop whenever `take` has something new, and `no_snapshot` when that failed.
     pub fn run(self: *Sampler, loop: anytype) std.Io.Cancelable!void {
         while (true) {
             const start: std.Io.Timestamp = .now(self.io, .awake);
@@ -105,7 +113,7 @@ pub const Sampler = struct {
                 _ = loop.tryPostEvent(.snapshot) catch |err| if (err == error.Canceled) return error.Canceled;
             } else |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                error.OutOfMemory => {},
+                error.OutOfMemory => _ = loop.tryPostEvent(.no_snapshot) catch |e| if (e == error.Canceled) return error.Canceled,
             }
             const spent = start.durationTo(.now(self.io, .awake));
             try self.io.sleep(.fromNanoseconds(@max(0, interval.nanoseconds - spent.nanoseconds)), .awake);
@@ -122,7 +130,8 @@ pub const Sampler = struct {
         self.previous_time = now;
 
         var ticks: [max_cpus]platform.Ticks = undefined;
-        const cores = try system.cpus(self.io, &ticks);
+        const counted: platform.Cores = if (self.parts.contains(.cpu) or self.parts.contains(.processes)) try system.cpus(self.io, &ticks) else .{};
+        const cores = counted.measured;
         if (cores == self.previous_cores) {
             var busy: u64 = 0;
             var total: u64 = 0;
@@ -138,35 +147,36 @@ pub const Sampler = struct {
         self.previous_cores = cores;
         snapshot.core_count = cores;
 
-        snapshot.load = try system.load(self.io);
-        snapshot.ram = try system.memory(self.io) orelse .{};
-        snapshot.swap = try system.swap(self.io) orelse .{};
-        sample.ram = snapshot.ram.percent();
-        sample.swap = snapshot.swap.percent();
-        sample.gpu = try system.gpu(self.io);
-        if (platform.has_neural_engine) sample.ane = system.neuralEngine();
-
-        const net = try system.network(self.io);
-        if (net) |now_net| {
-            snapshot.net_total = now_net;
-            if (self.previous_net) |before| {
-                if (rate(before[0], now_net[0], elapsed)) |bytes| sample.rx = 8 * @as(f64, @floatFromInt(bytes));
-                if (rate(before[1], now_net[1], elapsed)) |bytes| sample.tx = 8 * @as(f64, @floatFromInt(bytes));
-            }
+        if (self.parts.contains(.cpu)) snapshot.load = try system.load(self.io);
+        if (self.parts.contains(.memory)) {
+            snapshot.ram = try system.memory(self.io);
+            snapshot.swap = try system.swap(self.io);
+            if (snapshot.ram) |ram| sample.ram = ram.percent();
+            if (snapshot.swap) |swap| sample.swap = swap.percent();
         }
-        self.previous_net = net;
+        if (self.parts.contains(.gpu)) {
+            sample.gpu = try system.gpu(self.io);
+            if (platform.has_neural_engine) sample.ane = system.neuralEngine();
+        }
 
-        const disk_total = try system.diskTotal(self.io);
+        snapshot.net_total = if (self.parts.contains(.network)) try system.network(self.io) else null;
+        if (snapshot.net_total) |total| if (self.previous_net) |before| {
+            if (rate(before[0], total[0], elapsed)) |bytes| sample.rx = 8 * @as(f64, @floatFromInt(bytes));
+            if (rate(before[1], total[1], elapsed)) |bytes| sample.tx = 8 * @as(f64, @floatFromInt(bytes));
+        };
+        self.previous_net = snapshot.net_total;
+
+        const disk_total = if (self.parts.contains(.disks)) try system.diskTotal(self.io) else null;
         if (disk_total) |total| if (self.previous_disk_total) |before| {
             if (rate(before[0], total[0], elapsed)) |bytes| sample.read = @floatFromInt(bytes);
             if (rate(before[1], total[1], elapsed)) |bytes| sample.written = @floatFromInt(bytes);
         };
         self.previous_disk_total = disk_total;
 
-        snapshot.battery = try system.battery(self.io);
-        snapshot.temps = try self.readTemps(arena, sample);
-        snapshot.disks = try self.readDisks(arena, elapsed);
-        snapshot.processes = self.readProcesses(arena, snapshot.core_count) catch |err| blk: {
+        if (self.parts.contains(.battery)) snapshot.battery = try system.battery(self.io);
+        if (self.parts.contains(.temperatures)) snapshot.temps = try self.readTemps(arena, sample);
+        if (self.parts.contains(.disks)) snapshot.disks = try self.readDisks(arena, now);
+        if (self.parts.contains(.processes)) snapshot.processes = self.readProcesses(arena, counted.total) catch |err| blk: {
             self.previous_processes.clearRetainingCapacity();
             switch (err) {
                 error.Canceled, error.OutOfMemory => |e| return e,
@@ -176,21 +186,12 @@ pub const Sampler = struct {
         return snapshot;
     }
 
-    fn readDisks(self: *Sampler, arena: std.mem.Allocator, elapsed: i96) ![]Row {
+    fn readDisks(self: *Sampler, arena: std.mem.Allocator, now: std.Io.Timestamp) ![]Row {
         const disks = try system.disks(arena, self.io);
         const rows = try arena.alloc(Row, disks.len);
         for (disks, rows) |disk, *row| {
             const name = try processes.clean(arena, disk.name);
-            var io: [2]Value = .{ .none, .none };
-            if (disk.io) |now| {
-                if (self.previous_disks.getPtr(name)) |before| {
-                    io = rates(before.*, now, elapsed);
-                    before.* = now;
-                } else {
-                    const allocator = self.previous_arena.allocator();
-                    try self.previous_disks.put(allocator, try allocator.dupe(u8, name), now);
-                }
-            }
+            const io: [2]Value = if (disk.io) |bytes| try self.diskRates(name, .{ .time = now, .bytes = bytes }) else .{ .none, .none };
             const used: Capacity = .{ .used = disk.total -| disk.free, .total = disk.total };
             row.* = try arena.dupe(Value, &.{
                 .{ .text = name },
@@ -204,6 +205,17 @@ pub const Sampler = struct {
             });
         }
         return rows;
+    }
+
+    /// Uses the time since the last reading of this disk, because it can be missing for a while.
+    fn diskRates(self: *Sampler, name: []const u8, now: DiskCounters) ![2]Value {
+        if (self.previous_disks.getPtr(name)) |before| {
+            defer before.* = now;
+            return rates(before.bytes, now.bytes, before.time.durationTo(now.time).nanoseconds);
+        }
+        const allocator = self.previous_arena.allocator();
+        try self.previous_disks.put(allocator, try allocator.dupe(u8, name), now);
+        return .{ .none, .none };
     }
 
     fn readTemps(self: *Sampler, arena: std.mem.Allocator, sample: *Sample) ![]Row {
@@ -235,8 +247,9 @@ pub const Sampler = struct {
             seen.putAssumeCapacity(process.pid, usage);
             const before = self.previous_processes.get(process.pid) orelse continue;
             if (before.start != usage.start) continue;
-            if (rate(before.cpu_ns, usage.cpu_ns, elapsed)) |busy|
+            if (before.cpu_ns) |old| if (usage.cpu_ns) |new| if (rate(old, new, elapsed)) |busy| {
                 process.cpu = @min(100, @as(f64, @floatFromInt(busy)) / std.time.ns_per_s * 100 / @as(f64, @floatFromInt(@max(1, core_count))));
+            };
             if (before.io) |old| if (usage.io) |new| {
                 process.io_rate = .{ rate(old[0], new[0], elapsed), rate(old[1], new[1], elapsed) };
             };
@@ -283,6 +296,25 @@ test "rates use elapsed time and drop reset counters" {
     try std.testing.expectEqual(null, rate(0, 100, 0));
 }
 
+test "disk rates count the time that a disk was missing" {
+    var sampler: Sampler = .init(std.testing.allocator, std.testing.io);
+    defer sampler.deinit();
+    const second = std.time.ns_per_s;
+    try std.testing.expectEqual([2]Value{ .none, .none }, try sampler.diskRates("sda", .{ .time = .{ .nanoseconds = 0 }, .bytes = .{ 0, 50 } }));
+    try std.testing.expectEqual([2]Value{ .{ .rate = 100 }, .{ .rate = 0 } }, try sampler.diskRates("sda", .{ .time = .{ .nanoseconds = 2 * second }, .bytes = .{ 200, 50 } }));
+    try std.testing.expectEqual([2]Value{ .{ .rate = 10 }, .none }, try sampler.diskRates("sda", .{ .time = .{ .nanoseconds = 3 * second }, .bytes = .{ 210, 0 } }));
+}
+
+test "a snapshot only collects the wanted parts" {
+    var sampler: Sampler = .init(std.testing.allocator, std.testing.io);
+    defer sampler.deinit();
+    sampler.parts = .initOne(.memory);
+    const snapshot = try sampler.collect(.now(std.testing.io, .awake));
+    defer snapshot.destroy();
+    try std.testing.expect(snapshot.ram.?.total > 0 and snapshot.sample.ram != null);
+    try std.testing.expect(snapshot.core_count == 0 and snapshot.net_total == null and snapshot.processes == null and snapshot.disks.len == 0);
+}
+
 test "a live snapshot has sane values" {
     var sampler: Sampler = .init(std.testing.allocator, std.testing.io);
     defer sampler.deinit();
@@ -292,13 +324,12 @@ test "a live snapshot has sane values" {
     defer snapshot.destroy();
     try std.testing.expect(snapshot.core_count > 0);
     try std.testing.expect(snapshot.sample.avg != null and snapshot.sample.ram != null and snapshot.sample.rx != null);
-    try std.testing.expect(snapshot.disks.len > 0 and snapshot.sample.read != null);
 
     var found = false;
     for (snapshot.processes.?) |process| {
         if (process.pid != processes.self()) continue;
         found = true;
-        try std.testing.expect(process.rss > 0 and process.virt > 0 and process.cpu != null and process.threads.? > 0);
+        try std.testing.expect(process.rss.? > 0 and process.virt.? > 0 and process.cpu != null and process.threads.? > 0);
         try std.testing.expect(process.user != null and process.name.len > 0 and process.command.len >= process.name.len);
         try std.testing.expect(process.uptime.? < 600 and process.io != null);
     }

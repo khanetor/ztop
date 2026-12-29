@@ -70,19 +70,19 @@ fn sysctlNamed(comptime T: type, name: [:0]const u8) ?T {
     return if (std.c.sysctlbyname(name.ptr, &result, &size, null, 0) == 0) result else null;
 }
 
-pub fn cpus(_: Io, out: *[platform.max_cpus]platform.Ticks) Io.Cancelable!usize {
+pub fn cpus(_: Io, out: *[platform.max_cpus]platform.Ticks) Io.Cancelable!platform.Cores {
     var cores: c.natural_t = undefined;
     var info: c.processor_info_array_t = undefined;
     var count: c.mach_msg_type_number_t = undefined;
     const host = c.mach_host_self();
     defer _ = c.mach_port_deallocate(c.mach_task_self_, host);
-    if (c.host_processor_info(host, c.PROCESSOR_CPU_LOAD_INFO, &cores, &info, &count) != c.KERN_SUCCESS) return 0;
+    if (c.host_processor_info(host, c.PROCESSOR_CPU_LOAD_INFO, &cores, &info, &count) != c.KERN_SUCCESS) return .{};
     defer _ = c.vm_deallocate(c.mach_task_self_, @intFromPtr(info), count * @sizeOf(c.integer_t));
     const n = @min(cores, out.len);
     const loads: [*]const [c.CPU_STATE_MAX]u32 = @ptrCast(info);
     for (loads[0..n], out[0..n]) |core, *ticks|
         ticks.* = .{ core[c.CPU_STATE_USER], core[c.CPU_STATE_SYSTEM], core[c.CPU_STATE_NICE], core[c.CPU_STATE_IDLE] };
-    return n;
+    return .{ .measured = n, .total = cores };
 }
 
 pub fn load(_: Io) Io.Cancelable!?[3]f64 {
@@ -202,7 +202,6 @@ pub fn temps(arena: Allocator, _: Io) Error![]platform.Temp {
     return result.items;
 }
 
-/// Bytes read and written by a disk driver.
 fn driverIo(driver: c.io_registry_entry_t) ?[2]u64 {
     const stats = dictionaryOf(driver, "Statistics") orelse return null;
     defer c.CFRelease(stats);
