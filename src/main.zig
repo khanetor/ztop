@@ -24,6 +24,10 @@ pub fn main(init: std.process.Init) !void {
     try stdout_writer.flush();
 }
 
+test "libvaxis is available" {
+    try std.testing.expectEqual(@as(?u21, 'q'), (@import("vaxis").Key{ .codepoint = 'q' }).codepoint);
+}
+
 test "simple test" {
     const gpa = std.testing.allocator;
     var list: std.ArrayList(i32) = .empty;

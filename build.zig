@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
 
     const mod = b.addModule("ztop", .{
         .root_source_file = b.path("src/root.zig"),
@@ -17,6 +18,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "ztop", .module = mod },
+                .{ .name = "vaxis", .module = vaxis.module("vaxis") },
             },
         }),
     });
