@@ -22,7 +22,7 @@ pub const History = struct {
         return .{ .samples = try gpa.alloc(metrics.Sample, max_span + 40) };
     }
 
-    pub fn deinit(self: *History, gpa: std.mem.Allocator) void {
+    pub fn deinit(self: *const History, gpa: std.mem.Allocator) void {
         gpa.free(self.samples);
     }
 
@@ -30,6 +30,12 @@ pub const History = struct {
         self.samples[self.next] = sample;
         self.next = (self.next + 1) % self.samples.len;
         self.count = @min(self.count + 1, self.samples.len);
+    }
+
+    /// Moves the samples of another history to the end of this one.
+    pub fn take(self: *History, other: *History) void {
+        for (0..other.count) |i| self.push(other.at(i).*);
+        other.count = 0;
     }
 
     fn at(self: *const History, i: usize) *const metrics.Sample {
@@ -148,7 +154,6 @@ test "history wraps in order and stops at its end" {
     try std.testing.expectEqual(std.time.ns_per_s, history.at(0).time.nanoseconds);
     try std.testing.expectEqual(@as(i96, len) * std.time.ns_per_s, history.at(len - 1).time.nanoseconds);
 
-    // Samples after the end arrived while the screen was frozen.
     history.end = .{ .nanoseconds = 100 * std.time.ns_per_s };
     const rx = [_]Series{.{ .source = .rx, .color = .default }};
     try std.testing.expectEqual(100, history.peak(&rx, 30));

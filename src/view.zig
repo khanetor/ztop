@@ -314,4 +314,10 @@ test "folding hides a branch and adds up what it uses" {
     defer folded.deinit(testing.allocator);
     try folded.put(testing.allocator, 20, {});
     try expectRows(.{ .folded = &folded, .mode = .tree }, 1, [_][]const u8{ "init", "├─ + shell", "└─ editor", "orphan" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const sorter: table.Table = .{ .columns = &columns, .sort = 2, .descending = true };
+    const shell = (try build(arena.allocator(), &test_list, .{ .folded = &folded, .mode = .tree, .memory_as_bytes = true }, &sorter)).rows[1];
+    try testing.expectEqual(36, shell[2].percent);
+    try testing.expectEqual(30, shell[3].bytes);
 }

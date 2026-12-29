@@ -5,9 +5,10 @@ set -eu
 cd "$(dirname "$0")/.."
 [ -n "${ZTOP:-}" ] || zig build
 scratch=$(mktemp -d /tmp/ztop-smoke.XXXXXX)
-# The copy has a name that no other process has, so the test can safely stop it.
+# No other process has this name, not even another run of this test, so it is safe to stop.
+victim=victim$$
 cp "${ZTOP:-zig-out/bin/ztop}" "$scratch/ztop"
-cp "$scratch/ztop" "$scratch/ztopvictim"
+cp "$scratch/ztop" "$scratch/$victim"
 session() { tmux -S "$scratch/tmux" -f /dev/null "$@"; }
 cleanup() {
     session kill-server 2>/dev/null || true
@@ -49,7 +50,8 @@ keys() {
     done
 }
 
-session new-session -d -x 80 -y 24 -s victim "exec $scratch/ztopvictim"
+session new-session -d -x 80 -y 24 -s victim "exec $scratch/$victim"
+victim_pid=$(session display-message -pt victim '#{pane_pid}')
 session new-session -d -x 80 -y 24 -s smoke "exec $scratch/ztop"
 for title in '┌ CPU' '┌ Memory' '┌ GPU' '┌ Temperatures' '┌ Disks' '┌ Network' '┌ Processes' 'RX:' '60s'; do
     screen_has "$title"
@@ -81,30 +83,32 @@ screen_has '75s'
 keys J
 
 keys /
-session send-keys -t smoke -l ZTOPVICTIM
-screen_has '> ZTOPVICTIM'
-screen_has '│[0-9]+ +ztopvictim '
+session send-keys -t smoke -l "VICTIM$$"
+screen_has "> VICTIM$$"
+screen_has "│$victim_pid +$victim "
 session send-keys -t smoke -l q
 screen_has 'No matching processes'
 keys BSpace Enter
-screen_has '│[0-9]+ +ztopvictim '
+screen_has "│$victim_pid +$victim "
 keys t
-screen_has '─ ztopvictim '
+screen_has "─ $victim "
 keys a
 screen_has 'Count\(p\)'
-screen_has '│1 +ztopvictim '
+screen_has "│1 +$victim "
 keys a w
-screen_has 'Command of ztopvictim'
+screen_has "Command of $victim"
 keys Escape d d
-screen_has 'Stop ztopvictim \([0-9]+\)\?'
+screen_has "Stop $victim \\($victim_pid\\)\\?"
 keys Escape
-screen_lacks 'Stop ztopvictim'
+screen_lacks "Stop $victim"
 session has-session -t victim || fail 'Esc stopped the process.'
-keys d d Enter
+keys d d
+screen_has "Stop $victim \\($victim_pid\\)\\?"
+keys Enter
 ended victim
 screen_has 'No matching processes'
 keys Escape
-screen_lacks '> ZTOPVICTIM'
+screen_lacks "> VICTIM$$"
 keys C-c
 ended smoke
 

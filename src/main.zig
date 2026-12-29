@@ -59,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
     defer vx.deinit(gpa, writer);
     var sampler: metrics.Sampler = .init(gpa, init.io);
     defer sampler.deinit();
-    var dashboard: Dashboard = .init(gpa, &sampler, mode, try .init(gpa));
+    var dashboard: Dashboard = try .init(gpa, &sampler, mode);
     defer dashboard.deinit();
     var frame: std.heap.ArenaAllocator = .init(gpa);
     defer frame.deinit();
@@ -312,6 +312,8 @@ const Dashboard = struct {
     dark_background: bool = true,
     snapshot: ?*metrics.Snapshot = null,
     history: chart.History,
+    /// What arrives while the screen is frozen, so that it can't push out what the graphs show.
+    recorded: chart.History,
     frozen: bool = false,
     /// The last snapshot failed, so the screen shows older values.
     stale: bool = false,
@@ -350,13 +352,16 @@ const Dashboard = struct {
     redraw: bool = true,
     quit: bool = false,
 
-    fn init(gpa: std.mem.Allocator, sampler: *metrics.Sampler, mode: Theme.Mode, history: chart.History) Dashboard {
-        return .{ .gpa = gpa, .sampler = sampler, .mode = mode, .history = history, .proc_arena = .init(gpa), .overlay_arena = .init(gpa) };
+    fn init(gpa: std.mem.Allocator, sampler: *metrics.Sampler, mode: Theme.Mode) !Dashboard {
+        const history: chart.History = try .init(gpa);
+        errdefer history.deinit(gpa);
+        return .{ .gpa = gpa, .sampler = sampler, .mode = mode, .history = history, .recorded = try .init(gpa), .proc_arena = .init(gpa), .overlay_arena = .init(gpa) };
     }
 
     fn deinit(self: *Dashboard) void {
         if (self.snapshot) |snapshot| snapshot.destroy();
         self.history.deinit(self.gpa);
+        self.recorded.deinit(self.gpa);
         self.folded.deinit(self.gpa);
         self.proc_arena.deinit();
         self.overlay_arena.deinit();
@@ -386,6 +391,7 @@ const Dashboard = struct {
         if (self.snapshot) |previous| previous.destroy();
         self.snapshot = snapshot;
         self.stale = false;
+        self.history.take(&self.recorded);
         self.history.push(snapshot.sample);
         self.history.end = snapshot.sample.time;
         if (snapshot.battery == null and self.focus == .battery) self.focus = .processes;
@@ -403,7 +409,6 @@ const Dashboard = struct {
         try self.showProcesses();
     }
 
-    /// Rebuilds the process rows after new data or a change of view.
     fn showProcesses(self: *Dashboard) !void {
         const snapshot = self.snapshot orelse return;
         const options: view.Options = .{
@@ -435,8 +440,11 @@ const Dashboard = struct {
 
     /// Returns false for keys that keep their usual meaning while typing a search.
     fn searchKey(self: *Dashboard, key: vaxis.Key) !bool {
-        if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.escape, .{})) {
+        if (key.matches(vaxis.Key.enter, .{})) {
             self.searching = false;
+        } else if (key.matches(vaxis.Key.escape, .{})) {
+            self.searching = false;
+            try self.setQueryLen(0);
         } else if (key.matches(vaxis.Key.backspace, .{})) {
             var len = self.query_len -| 1;
             while (len > 0 and self.query_buffer[len] & 0xc0 == 0x80) len -= 1;
@@ -467,8 +475,7 @@ const Dashboard = struct {
             .snapshot => {
                 const snapshot = self.sampler.take() orelse return;
                 if (self.frozen) {
-                    // The graphs have no hole after a freeze, because they keep recording.
-                    self.history.push(snapshot.sample);
+                    self.recorded.push(snapshot.sample);
                     return snapshot.destroy();
                 }
                 try self.refresh(snapshot);
@@ -499,7 +506,9 @@ const Dashboard = struct {
                     if (!rect.contains(mouse.col, mouse.row)) continue;
                     self.select(panel);
                     if (wheel != 0) {
-                        if (self.activeTable()) |t| t.move(3 * wheel) else self.zoom(15 * wheel);
+                        const over_cpu_graph = panel == .cpu and mouse.col < self.cpus.starts[0];
+                        const list = if (over_cpu_graph) null else self.activeTable();
+                        if (list) |t| t.move(3 * wheel) else self.zoom(15 * wheel);
                     } else if (mouse.button == .left) try self.click(panel, mouse.col, mouse.row);
                     self.redraw = true;
                     break;
@@ -550,9 +559,7 @@ const Dashboard = struct {
             if (self.focus == .processes and self.query_len > 0) try self.setQueryLen(0) else self.expanded = false;
         } else if (key.matches('f', .{})) {
             self.frozen = !self.frozen;
-        } else if (self.focus == .processes and try self.pressProcesses(key, pending)) {
-            // Handled.
-        } else if (self.tab(self.focus) != null and (key.matchesAny(&.{ 'h', Key.left }, .{}) or key.matchesAny(&.{ 'l', Key.right }, .{}))) {
+        } else if (self.focus == .processes and try self.pressProcesses(key, pending)) {} else if (self.tab(self.focus) != null and (key.matchesAny(&.{ 'h', Key.left }, .{}) or key.matchesAny(&.{ 'l', Key.right }, .{}))) {
             self.tab(self.focus).?.* = if (key.matchesAny(&.{ 'h', Key.left }, .{})) .list else .graph;
         } else if (self.graphHasFocus() and key.matches('+', .{})) {
             self.zoom(-15);
@@ -636,7 +643,6 @@ const Dashboard = struct {
 
     fn moveOverlay(self: *Dashboard, delta: isize) void {
         switch (self.overlay.?) {
-            // Drawing limits the scroll position to the text.
             .text => self.overlay_scroll = @intCast(@max(0, @as(isize, @intCast(self.overlay_scroll)) +| delta)),
             .stop => |*stop| stop.choice = @intCast(std.math.clamp(@as(isize, @intCast(stop.choice)) +| delta, 0, @as(isize, processes.signals.len - 1))),
         }
@@ -649,7 +655,6 @@ const Dashboard = struct {
         if (key.matches('g', .{})) self.moveOverlay(std.math.minInt(isize)) else if (listMove(key, page)) |delta| self.moveOverlay(delta);
     }
 
-    /// Asks before stopping the selected process, or all processes of the selected group.
     fn askToStop(self: *Dashboard) !void {
         const entry = self.selectedProcess() orelse return;
         const arena = self.overlay_arena.allocator();
@@ -1072,7 +1077,7 @@ const TestDashboard = struct {
     fn init(self: *TestDashboard) !void {
         const gpa = std.testing.allocator;
         self.sampler = .init(gpa, std.testing.io);
-        self.dashboard = .init(gpa, &self.sampler, .auto, try .init(gpa));
+        self.dashboard = try .init(gpa, &self.sampler, .auto);
         const snapshot = try gpa.create(metrics.Snapshot);
         snapshot.* = .{ .arena = .init(gpa), .sample = .{ .time = .{ .nanoseconds = 0 }, .avg = 50, .rx = 1000 }, .core_count = 4, .ram = .{ .used = 1, .total = 2 } };
         errdefer snapshot.destroy();
@@ -1156,6 +1161,10 @@ test "searching filters processes by name while typing" {
     try t.key(vaxis.Key.enter, .{});
     try t.keys("ddwh ");
     try std.testing.expect(!t.dashboard.searching and t.dashboard.query_len == 64 and t.dashboard.overlay == null);
+    try t.keys("/");
+    try t.key(vaxis.Key.escape, .{});
+    try std.testing.expect(!t.dashboard.searching and t.dashboard.query_len == 0);
+    try std.testing.expectEqual(4, t.dashboard.procs.rows.len);
 }
 
 test "process views react to their keys" {
@@ -1242,8 +1251,46 @@ test "tabs, zoom and freeze" {
     try std.testing.expect(t.dashboard.activeTable() != null);
     try t.key(vaxis.Key.up, .{ .ctrl = true });
     try std.testing.expectEqual(.temperatures, t.dashboard.focus);
+}
+
+test "freezing keeps the graphs, and continuing fills them in" {
+    var t: TestDashboard = undefined;
+    try t.init();
+    defer t.deinit();
     try t.keys("f");
-    try std.testing.expect(t.dashboard.frozen);
+    const wrapped = t.dashboard.history.samples.len + 5;
+    for (1..wrapped) |i| {
+        const snapshot = try std.testing.allocator.create(metrics.Snapshot);
+        snapshot.* = .{ .arena = .init(std.testing.allocator), .sample = .{ .time = .{ .nanoseconds = @as(i96, i) * std.time.ns_per_s }, .rx = 2000 } };
+        t.sampler.latest.store(snapshot, .release);
+        try t.dashboard.handle(.snapshot);
+    }
+    const rx = [_]chart.Series{.{ .source = .rx, .color = .default }};
+    try std.testing.expectEqual(1000, t.dashboard.history.peak(&rx, chart.max_span));
+    try t.keys("f");
+    const snapshot = try std.testing.allocator.create(metrics.Snapshot);
+    snapshot.* = .{ .arena = .init(std.testing.allocator), .sample = .{ .time = .{ .nanoseconds = @as(i96, wrapped) * std.time.ns_per_s } } };
+    t.sampler.latest.store(snapshot, .release);
+    try t.dashboard.handle(.snapshot);
+    try std.testing.expectEqual(2000, t.dashboard.history.peak(&rx, chart.max_span));
+    try std.testing.expectEqual(t.dashboard.history.samples.len, t.dashboard.history.count);
+}
+
+test "the mouse wheel zooms the CPU graph and scrolls its list" {
+    var t: TestDashboard = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try t.draw(arena.allocator(), 120, 40);
+    var wheel: vaxis.Mouse = .{ .col = 10, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press };
+    try t.dashboard.handle(.{ .mouse = wheel });
+    try std.testing.expectEqual(75, t.dashboard.spans[@backingInt(Panel.cpu)]);
+    try std.testing.expectEqual(0, t.dashboard.cpus.selected);
+    wheel.col = @intCast(t.dashboard.cpus.starts[0] + 1);
+    try t.dashboard.handle(.{ .mouse = wheel });
+    try std.testing.expectEqual(75, t.dashboard.spans[@backingInt(Panel.cpu)]);
+    try std.testing.expectEqual(3, t.dashboard.cpus.selected);
 }
 
 test "every view draws at every size" {

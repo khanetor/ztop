@@ -37,11 +37,11 @@ ztop update
 ztop uninstall
 ```
 
-ztop keeps no settings or other files, so uninstalling only removes the program. Version 0.1.0 doesn't have these commands yet: run the install command again to update it.
+ztop keeps no settings or other files, so uninstalling only removes the program. Windows can't delete a program while it runs, so there the old one moves to the temporary folder. The next update deletes it. Version 0.1.0 doesn't have these commands yet: run the install command again to update it.
 
 ## For scripts and AI agents
 
-`ztop headless` prints one snapshot of the system as JSON instead of opening the dashboard. It takes about two seconds, because it measures loads and speeds in between. Use `--filter` to get only what you need:
+`ztop headless` prints one snapshot of the system as JSON instead of opening the dashboard. Loads and speeds take about two seconds, because it measures them in between. `memory`, `temperatures` and `battery` alone are instant. Use `--filter` to get only what you need:
 
 ```sh
 ztop headless --filter=cpu,memory
@@ -54,6 +54,7 @@ ztop headless --filter=cpu,memory
 The parts are `cpu`, `memory`, `gpu`, `temperatures`, `disks`, `network`, `battery` and `processes`.
 
 - Values that the system doesn't report are `null`.
+- `neural_engine_bandwidth_active_percent` is how often the Neural Engine moves data, not how busy it is.
 - `processes` has the number of processes, and the ten that use the most CPU and memory. `cpu_percent` is a share of all cores.
 - Full commands are left out, because they can contain passwords.
 - An unknown name in the filter prints the valid ones and ends with exit code 2.
@@ -69,7 +70,7 @@ zig build test
 sh tests/tmux-smoke.sh                # drives ztop in a real terminal, needs tmux
 ```
 
-GitHub Actions builds and tests every push on all three systems. To publish a release, set the version in `build.zig.zon`, commit, then push a tag with the same number:
+GitHub Actions builds and tests every push to `main`, pull request and release on all three systems. To publish a release, set the version in `build.zig.zon`, commit, then push a tag with the same number:
 
 ```sh
 git tag -m 'ztop 0.2.1' v0.2.1
@@ -128,7 +129,7 @@ No system needs `sudo`. Values that aren't available show as `N/A`.
 - **ANE BW** is how often the Neural Engine moves data, not how busy it is. The usual energy counter stays at zero on an M4 Pro.
 - Network totals leave out loopback. Traffic through a VPN or a bridge can count twice.
 - Linux lists filesystems on a `/dev` device, so not ZFS.
-- Windows reports memory that programs reserved. **Swap** is the part of it that doesn't fit in RAM.
+- On Windows, **Virt** is the memory that a process reserved, and its disk use includes other data that it reads and writes, such as network traffic.
 
 ## License
 

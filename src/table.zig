@@ -119,6 +119,7 @@ pub const Table = struct {
     }
 
     pub fn click(self: *Table, x: i32, y: i32) void {
+        if (x < self.starts[0]) return;
         if (y == self.top and self.sort != null) {
             var hit: ?usize = null;
             for (self.starts[0..self.columns.len], 0..) |start, i| if (x >= start) {
@@ -220,13 +221,14 @@ test "sorting toggles direction, breaks ties on the first column and keeps unkno
     const a = [_]Value{ .{ .int = 3 }, .{ .percent = 5 } };
     const b = [_]Value{ .{ .int = 1 }, .{ .percent = 5 } };
     const c = [_]Value{ .{ .int = 2 }, .none };
-    var rows = [_]Row{ &a, &b, &c };
+    const d = [_]Value{ .{ .int = 4 }, .{ .percent = 9 } };
+    var rows = [_]Row{ &a, &b, &c, &d };
     var table: Table = .{ .columns = &.{ .{ .title = "PID", .width = 5 }, .{ .title = "CPU", .width = 5, .descending = true } } };
     table.rows = &rows;
     table.sortBy(1);
-    try std.testing.expectEqualSlices(Row, &.{ &b, &a, &c }, table.rows);
+    try std.testing.expectEqualSlices(Row, &.{ &d, &b, &a, &c }, table.rows);
     table.sortBy(1);
-    try std.testing.expectEqualSlices(Row, &.{ &b, &a, &c }, table.rows);
+    try std.testing.expectEqualSlices(Row, &.{ &b, &a, &d, &c }, table.rows);
 }
 
 test "durations show their two largest units" {

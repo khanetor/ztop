@@ -47,13 +47,18 @@ jobs:
         run: |
           zig-out/bin/ztop headless > snapshot.json
           jq . snapshot.json
-          jq -e '.cpu.percent != null and .memory.used_bytes > 0 and .network.received_bytes_per_second != null and (.disks.mounts | length) > 0 and (.processes.top_cpu | length) == 10' snapshot.json
+          jq -e '.cpu.percent != null and .memory.used_bytes > 0 and .network.received_bytes_per_second != null and (.disks.mounts | length) > 0 and .disks.read_bytes_per_second != null and (.processes.top_cpu | length) == 10' snapshot.json
           zig-out/bin/ztop headless --filter=memory,gpu | jq -e 'keys == ["gpu", "memory"]'
       - name: Check that the tag matches the version
         if: startsWith(github.ref, 'refs/tags/v')
         run: test "$(zig-out/bin/ztop --version)" = "ztop ${GITHUB_REF_NAME#v}"
       # A tar file keeps the program executable, which a plain upload doesn't.
       - run: tar -czf ztop-${{ matrix.name }}.tar.gz -C zig-out/bin ztop${{ runner.os == 'Windows' && '.exe' || '' }} -C ../.. LICENSE THIRD-PARTY-NOTICES.txt
+      - name: Check that the packed program is this version
+        run: |
+          mkdir unpacked
+          tar -xzf ztop-${{ matrix.name }}.tar.gz -C unpacked
+          test "$(unpacked/ztop --version)" = "ztop $(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: ztop-${{ matrix.name }}.tar.gz
@@ -78,10 +83,9 @@ jobs:
           cp "ztop$exe" "copy$exe"
           ./copy uninstall
           test ! -e "copy$exe"
-          cp "ztop$exe" old
           ./ztop update
-          ./ztop --help
-          ! cmp -s "ztop$exe" old
+          test "$(./ztop --version)" != "ztop 0.0.1"
+          test -z "$(find . -name '.ztop-update*')"
 
   release:
     name: Publish the release
