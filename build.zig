@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
             app.linkFramework("IOKit", .{});
             app.linkSystemLibrary("IOReport", .{});
         },
-        .linux => app.addCSourceFile(.{ .file = b.path("src/linux.c") }),
+        .linux => {},
         .windows => {
             app.addCSourceFile(.{ .file = b.path("src/windows.c") });
             for ([_][]const u8{ "advapi32", "iphlpapi", "ntdll", "powrprof" }) |library| app.linkSystemLibrary(library, .{});
@@ -40,4 +40,17 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = app });
     b.step("test", "Run tests").dependOn(&b.addRunArtifact(tests).step);
+}
+
+/// Makes system headers available as `@import("c")`.
+fn importC(b: *std.Build, module: *std.Build.Module, headers: []const []const u8) *std.Build.Step.TranslateC {
+    var source: []const u8 = "";
+    for (headers) |header| source = b.fmt("{s}#include <{s}>\n", .{ source, header });
+    const translated = b.addTranslateC(.{
+        .root_source_file = b.addWriteFiles().add("c.h", source),
+        .target = module.resolved_target.?,
+        .optimize = module.optimize.?,
+    });
+    module.addImport("c", translated.createModule());
+    return translated;
 }

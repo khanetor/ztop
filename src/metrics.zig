@@ -1,45 +1,17 @@
 const std = @import("std");
+const platform = @import("platform.zig");
 const processes = @import("processes.zig");
 const table = @import("table.zig");
 const Process = processes.Process;
 const Row = table.Row;
 const Value = table.Value;
 
-pub const max_cpus = 256;
-pub const max_temps = 64;
-
-const Temp = extern struct { name: [64]u8, celsius: f64 };
-const Disk = extern struct { name: [64]u8, mount: [256]u8, total: u64, free: u64, read: u64, written: u64, has_io: c_int };
-
-pub const Battery = extern struct {
-    /// Unknown numbers are negative.
-    percent: f64,
-    watts: f64,
-    health: f64,
-    seconds: i64,
-    state: enum(c_int) { unknown, charging, discharging, full, idle, _ },
-};
-
-extern fn ztop_cpus(ticks: *[max_cpus][4]u32, max: c_int) c_int;
-extern fn ztop_memory(used: *u64, total: *u64) c_int;
-extern fn ztop_swap(used: *u64, total: *u64) c_int;
-extern fn ztop_gpu() c_int;
-extern fn ztop_ane(active: *f64) c_int;
-extern fn ztop_temps(out: [*]Temp, max: c_int) c_int;
-extern fn ztop_disks(out: [*]Disk, max: c_int) c_int;
-extern fn ztop_disk_total(bytes: *[2]u64) c_int;
-extern fn ztop_battery(out: *Battery) c_int;
-extern fn ztop_network(bytes: *[2]u64) c_int;
-extern fn ztop_load(loads: *[3]f64) c_int;
-
-pub const Capacity = struct {
-    used: u64 = 0,
-    total: u64 = 0,
-
-    pub fn percent(self: Capacity) ?f64 {
-        return if (self.total == 0) null else ratio(self.used, self.total);
-    }
-};
+pub const max_cpus = platform.max_cpus;
+pub const max_temps = platform.max_temps;
+pub const Battery = platform.Battery;
+pub const ratio = platform.ratio;
+const Capacity = platform.Capacity;
+const system = platform.system;
 
 pub const Source = union(enum) { avg, core: usize, ram, swap, gpu, ane, rx, tx, read, written, temp: usize };
 
@@ -95,7 +67,7 @@ pub const Sampler = struct {
     io: std.Io,
     latest: std.atomic.Value(?*Snapshot) = .init(null),
     previous_time: ?std.Io.Timestamp = null,
-    previous_ticks: [max_cpus][4]u32 = undefined,
+    previous_ticks: [max_cpus]platform.Ticks = undefined,
     previous_cores: usize = 0,
     previous_net: ?[2]u64 = null,
     previous_disks: std.StringHashMapUnmanaged([2]u64) = .empty,
@@ -149,8 +121,8 @@ pub const Sampler = struct {
         const elapsed: i96 = if (self.previous_time) |before| before.durationTo(now).nanoseconds else 0;
         self.previous_time = now;
 
-        var ticks: [max_cpus][4]u32 = undefined;
-        const cores: usize = @intCast(ztop_cpus(&ticks, max_cpus));
+        var ticks: [max_cpus]platform.Ticks = undefined;
+        const cores = try system.cpus(self.io, &ticks);
         if (cores == self.previous_cores) {
             var busy: u64 = 0;
             var total: u64 = 0;
@@ -166,39 +138,32 @@ pub const Sampler = struct {
         self.previous_cores = cores;
         snapshot.core_count = cores;
 
-        var loads: [3]f64 = undefined;
-        if (ztop_load(&loads) != 0) snapshot.load = loads;
-        if (ztop_memory(&snapshot.ram.used, &snapshot.ram.total) == 0) snapshot.ram = .{};
-        if (ztop_swap(&snapshot.swap.used, &snapshot.swap.total) == 0) snapshot.swap = .{};
+        snapshot.load = try system.load(self.io);
+        snapshot.ram = try system.memory(self.io) orelse .{};
+        snapshot.swap = try system.swap(self.io) orelse .{};
         sample.ram = snapshot.ram.percent();
         sample.swap = snapshot.swap.percent();
+        sample.gpu = try system.gpu(self.io);
+        if (platform.has_neural_engine) sample.ane = system.neuralEngine();
 
-        const gpu = ztop_gpu();
-        if (gpu >= 0) sample.gpu = @floatFromInt(gpu);
-        var ane: f64 = undefined;
-        if (ztop_ane(&ane) != 0) sample.ane = ane;
-
-        var net: [2]u64 = undefined;
-        if (ztop_network(&net) != 0) {
-            snapshot.net_total = net;
+        const net = try system.network(self.io);
+        if (net) |now_net| {
+            snapshot.net_total = now_net;
             if (self.previous_net) |before| {
-                if (rate(before[0], net[0], elapsed)) |bytes| sample.rx = 8 * @as(f64, @floatFromInt(bytes));
-                if (rate(before[1], net[1], elapsed)) |bytes| sample.tx = 8 * @as(f64, @floatFromInt(bytes));
+                if (rate(before[0], now_net[0], elapsed)) |bytes| sample.rx = 8 * @as(f64, @floatFromInt(bytes));
+                if (rate(before[1], now_net[1], elapsed)) |bytes| sample.tx = 8 * @as(f64, @floatFromInt(bytes));
             }
-            self.previous_net = net;
-        } else self.previous_net = null;
+        }
+        self.previous_net = net;
 
-        var total: [2]u64 = undefined;
-        if (ztop_disk_total(&total) != 0) {
-            if (self.previous_disk_total) |before| {
-                if (rate(before[0], total[0], elapsed)) |bytes| sample.read = @floatFromInt(bytes);
-                if (rate(before[1], total[1], elapsed)) |bytes| sample.written = @floatFromInt(bytes);
-            }
-            self.previous_disk_total = total;
-        } else self.previous_disk_total = null;
+        const disk_total = try system.diskTotal(self.io);
+        if (disk_total) |total| if (self.previous_disk_total) |before| {
+            if (rate(before[0], total[0], elapsed)) |bytes| sample.read = @floatFromInt(bytes);
+            if (rate(before[1], total[1], elapsed)) |bytes| sample.written = @floatFromInt(bytes);
+        };
+        self.previous_disk_total = disk_total;
 
-        var battery: Battery = undefined;
-        if (ztop_battery(&battery) != 0) snapshot.battery = battery;
+        snapshot.battery = try system.battery(self.io);
         snapshot.temps = try self.readTemps(arena, sample);
         snapshot.disks = try self.readDisks(arena, elapsed);
         snapshot.processes = self.readProcesses(arena, snapshot.core_count) catch |err| blk: {
@@ -212,14 +177,12 @@ pub const Sampler = struct {
     }
 
     fn readDisks(self: *Sampler, arena: std.mem.Allocator, elapsed: i96) ![]Row {
-        const disks = try arena.alloc(Disk, 64);
-        const count: usize = @intCast(ztop_disks(disks.ptr, @intCast(disks.len)));
-        const rows = try arena.alloc(Row, count);
-        for (disks[0..count], rows) |*disk, *row| {
-            const name = try processes.clean(arena, std.mem.sliceTo(&disk.name, 0));
+        const disks = try system.disks(arena, self.io);
+        const rows = try arena.alloc(Row, disks.len);
+        for (disks, rows) |disk, *row| {
+            const name = try processes.clean(arena, disk.name);
             var io: [2]Value = .{ .none, .none };
-            if (disk.has_io != 0) {
-                const now: [2]u64 = .{ disk.read, disk.written };
+            if (disk.io) |now| {
                 if (self.previous_disks.getPtr(name)) |before| {
                     io = rates(before.*, now, elapsed);
                     before.* = now;
@@ -231,7 +194,7 @@ pub const Sampler = struct {
             const used: Capacity = .{ .used = disk.total -| disk.free, .total = disk.total };
             row.* = try arena.dupe(Value, &.{
                 .{ .text = name },
-                .{ .text = try processes.clean(arena, std.mem.sliceTo(&disk.mount, 0)) },
+                .{ .text = try processes.clean(arena, disk.mount) },
                 .{ .bytes = used.used },
                 .{ .bytes = disk.free },
                 .{ .bytes = disk.total },
@@ -244,11 +207,10 @@ pub const Sampler = struct {
     }
 
     fn readTemps(self: *Sampler, arena: std.mem.Allocator, sample: *Sample) ![]Row {
-        const temps = try arena.alloc(Temp, max_temps);
-        const count: usize = @intCast(ztop_temps(temps.ptr, @intCast(temps.len)));
-        const rows = try arena.alloc(Row, count);
-        for (temps[0..count], rows) |*temp, *row| {
-            const name = try processes.clean(arena, std.mem.sliceTo(&temp.name, 0));
+        const temps = try system.temps(arena, self.io);
+        const rows = try arena.alloc(Row, temps.len);
+        for (temps, rows) |temp, *row| {
+            const name = try processes.clean(arena, temp.name);
             row.* = try arena.dupe(Value, &.{ .{ .text = name }, .{ .celsius = temp.celsius } });
             const place = self.temp_places.get(name) orelse new: {
                 const place = self.temp_places.count();
@@ -286,11 +248,7 @@ pub const Sampler = struct {
     }
 };
 
-pub fn ratio(used: u64, total: u64) f64 {
-    return @min(100, 100 * @as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(total)));
-}
-
-fn tickDelta(before: [4]u32, after: [4]u32) Capacity {
+fn tickDelta(before: platform.Ticks, after: platform.Ticks) Capacity {
     var busy: u64 = 0;
     for (before[0..3], after[0..3]) |a, b| busy += ticksSince(a, b);
     return .{ .used = busy, .total = busy + ticksSince(before[3], after[3]) };

@@ -1,7 +1,7 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 const metrics = @import("metrics.zig");
+const platform = @import("platform.zig");
 const chart = @import("chart.zig");
 const processes = @import("processes.zig");
 const table = @import("table.zig");
@@ -610,9 +610,10 @@ const Dashboard = struct {
         const stop = self.overlay.?.stop;
         var failed: usize = 0;
         var reason: []const u8 = "";
-        for (stop.targets) |target| processes.send(target.pid, target.start, processes.signals[stop.choice]) catch |err| {
+        for (stop.targets) |target| processes.send(self.sampler.io, target.pid, target.start, processes.signals[stop.choice]) catch |err| {
             // Someone else stopping it first is what the user wanted anyway.
             if (err == error.ProcessNotFound and stop.targets.len > 1) continue;
+            if (err == error.Canceled) return err;
             failed += 1;
             reason = switch (err) {
                 error.ProcessNotFound => "It has already ended.",
@@ -712,7 +713,7 @@ const Dashboard = struct {
             .cpu => if (snapshot.load) |load| try std.fmt.allocPrint(arena, "CPU ─ {d:.2} {d:.2} {d:.2}", .{ load[0], load[1], load[2] }) else "CPU",
             .battery => "Battery",
             .memory => "Memory",
-            .accelerators => if (has_neural_engine) "GPU / Neural Engine" else "GPU",
+            .accelerators => if (platform.has_neural_engine) "GPU / Neural Engine" else "GPU",
             .temperatures => "Temperatures",
             .disks => "Disks",
             .network => "Network",
@@ -743,7 +744,7 @@ const Dashboard = struct {
                 const gpu = try label(arena, "GPU", snapshot.sample.gpu);
                 const ane = try label(arena, "ANE BW", snapshot.sample.ane);
                 const series = [_]chart.Series{ .{ .source = .gpu, .color = palette.gpu }, .{ .source = .ane, .color = palette.ane } };
-                const legends: []const []const u8 = if (!has_neural_engine)
+                const legends: []const []const u8 = if (!platform.has_neural_engine)
                     &.{gpu}
                 else if (win.height >= 5)
                     &.{ gpu, ane }
@@ -851,14 +852,14 @@ const Dashboard = struct {
             .discharging => "On battery",
             .full => "Full",
             .idle => "Plugged in",
-            else => "Unknown state",
+            .unknown => "Unknown state",
         };
-        const flowing = battery.watts >= 0.05 and (battery.state == .charging or battery.state == .discharging);
-        try lines.append(arena, if (flowing) try std.fmt.allocPrint(arena, "{s} {d:.1}W", .{ state, battery.watts }) else state);
-        if (battery.seconds >= 0) try lines.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{
-            try table.formatSeconds(arena, @intCast(battery.seconds)), if (battery.state == .charging) "to full" else "left",
+        const watts = if (battery.state == .charging or battery.state == .discharging) battery.watts orelse 0 else 0;
+        try lines.append(arena, if (watts >= 0.05) try std.fmt.allocPrint(arena, "{s} {d:.1}W", .{ state, watts }) else state);
+        if (battery.seconds) |seconds| try lines.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{
+            try table.formatSeconds(arena, seconds), if (battery.state == .charging) "to full" else "left",
         }));
-        if (battery.health >= 0) try lines.append(arena, try std.fmt.allocPrint(arena, "Health {d:.0}%", .{battery.health}));
+        if (battery.health) |health| try lines.append(arena, try std.fmt.allocPrint(arena, "Health {d:.0}%", .{health}));
         for (lines.items, 1..) |line, y| table.text(win, 0, @intCast(y), win.width, line, .{ .fg = palette.text });
     }
 
@@ -870,8 +871,6 @@ const Dashboard = struct {
         for (legends, series[0..legends.len], 0..) |text, s, i| table.text(win, 0, @intCast(i), win.width, text, .{ .fg = s.color });
     }
 };
-
-const has_neural_engine = builtin.os.tag == .macos;
 
 fn panelDirection(key: vaxis.Key) ?Direction {
     const Key = vaxis.Key;
@@ -1159,6 +1158,7 @@ test {
     _ = Theme;
     _ = chart;
     _ = metrics;
+    _ = platform;
     _ = processes;
     _ = table;
     _ = view;
