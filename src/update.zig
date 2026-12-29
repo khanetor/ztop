@@ -19,13 +19,12 @@ const archive: ?[]const u8 = switch (builtin.os.tag) {
     else => null,
 };
 
-/// What to tell the user.
 pub const Outcome = union(enum) { ok: []const u8, failed: []const u8 };
 
 /// `temp` is a directory for the old program on Windows.
 pub fn update(arena: Allocator, io: Io, temp: ?[]const u8) !Outcome {
     const file = archive orelse return .{ .failed = "There is no ready-made ztop for this system. Build it from " ++ releases[0 .. releases.len - "/releases".len] ++ "\n" };
-    const page = switch (try run(arena, io, .cwd(), &.{ "curl", "-fsSL", "--max-time", "30", "-o", if (windows) "NUL" else "/dev/null", "-w", "%{url_effective}", releases ++ "/latest" })) {
+    const page = switch (try run(arena, io, .cwd(), &.{ try tool(arena, "curl"), "-fsSL", "--max-time", "30", "-o", if (windows) "NUL" else "/dev/null", "-w", "%{url_effective}", releases ++ "/latest" })) {
         .ok => |output| output,
         .failed => |message| return .{ .failed = message },
     };
@@ -34,14 +33,16 @@ pub fn update(arena: Allocator, io: Io, temp: ?[]const u8) !Outcome {
 
     const path = try installedPath(arena, io);
     const home = std.fs.path.dirname(path).?;
+    if (windows) for ([_]?[]const u8{ home, temp }) |directory| deleteOld(io, directory orelse continue);
     // On the same disk as the program, so that it can take its place in one step.
-    const work_path = try std.fs.path.join(arena, &.{ home, ".ztop-update" });
-    Io.Dir.cwd().createDirPath(io, work_path) catch |err| return refused(arena, "change", home, err);
+    const work_path = try std.fmt.allocPrint(arena, "{s}{c}.ztop-update-{d}", .{ home, std.fs.path.sep, Io.Timestamp.now(io, .real).nanoseconds });
+    // Fails when it exists, so that the cleanup only ever deletes ztop's own files.
+    Io.Dir.cwd().createDir(io, work_path, .default_dir) catch |err| return refused(arena, "change", home, err);
     defer Io.Dir.cwd().deleteTree(io, work_path) catch {};
     const work = try Io.Dir.cwd().openDir(io, work_path, .{});
     defer work.close(io);
     const link = try std.fmt.allocPrint(arena, "{s}/download/v{f}/{s}", .{ releases, newest, file });
-    switch (try run(arena, io, work, &.{ "curl", "-fsSL", "--max-time", "300", "-o", file, link })) {
+    switch (try run(arena, io, work, &.{ try tool(arena, "curl"), "-fsSL", "--max-time", "300", "-o", file, link })) {
         .ok => {},
         .failed => |message| return .{ .failed = message },
     }
@@ -51,14 +52,14 @@ pub fn update(arena: Allocator, io: Io, temp: ?[]const u8) !Outcome {
 
 /// Unpacks the program and puts it in the place of the old one. Returns null when that worked.
 fn install(arena: Allocator, io: Io, work: Io.Dir, file: []const u8, path: []const u8, temp: ?[]const u8) !?Outcome {
-    switch (try run(arena, io, work, &.{ "tar", "-xzf", file, program })) {
+    switch (try run(arena, io, work, &.{ try tool(arena, "tar"), "-xzf", file, program })) {
         .ok => {},
         .failed => |message| return .{ .failed = message },
     }
     const old: ?[]const u8 = if (windows) moveAway(arena, io, path, temp) catch |err| return try refused(arena, "replace", path, err) else null;
     work.rename(program, .cwd(), path, io) catch |err| {
-        // Puts the old program back, so that there always is one.
-        if (old) |away| move(arena, away, path) catch {};
+        if (old) |away| move(arena, away, path) catch
+            return .{ .failed = try std.fmt.allocPrint(arena, "Couldn't replace {s}: {t}. The old ztop is now {s}. Move it back to keep using it.\n", .{ path, err, away }) };
         return try refused(arena, "replace", path, err);
     };
     return null;
@@ -78,9 +79,30 @@ pub fn uninstall(arena: Allocator, io: Io, temp: ?[]const u8) !Outcome {
     return .{ .ok = try std.fmt.allocPrint(arena, "Removed {s}. ztop keeps no other files.\n", .{path}) };
 }
 
+/// Windows starts programs from the current directory first, and anyone could have put a `curl.exe` there.
+fn tool(arena: Allocator, comptime name: []const u8) ![]const u8 {
+    if (!windows) return name;
+    var directory: [260]u16 = undefined;
+    const length = GetSystemDirectoryW(&directory, directory.len);
+    if (length == 0 or length > directory.len) return error.Unexpected;
+    return std.fmt.allocPrint(arena, "{f}\\" ++ name ++ ".exe", .{std.unicode.fmtUtf16Le(directory[0..length])});
+}
+extern "kernel32" fn GetSystemDirectoryW(buffer: [*]u16, size: u32) callconv(.winapi) u32;
+
+const old_prefix = "ztop-old-";
+
+/// Deletes programs that earlier updates moved away.
+fn deleteOld(io: Io, directory: []const u8) void {
+    const dir = Io.Dir.cwd().openDir(io, directory, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (entries.next(io) catch return) |entry|
+        if (std.mem.startsWith(u8, entry.name, old_prefix)) dir.deleteFile(io, entry.name) catch {};
+}
+
 /// Windows can't delete a program that runs, but it can move it.
 fn moveAway(arena: Allocator, io: Io, path: []const u8, temp: ?[]const u8) ![]const u8 {
-    const name = try std.fmt.allocPrint(arena, "ztop-old-{d}.exe", .{Io.Timestamp.now(io, .real).nanoseconds});
+    const name = try std.fmt.allocPrint(arena, old_prefix ++ "{d}.exe", .{Io.Timestamp.now(io, .real).nanoseconds});
     if (temp) |directory| {
         const away = try std.fs.path.join(arena, &.{ directory, name });
         // Fails when the temporary directory is on another disk.
@@ -139,6 +161,19 @@ test "the newest version comes from the address of the release" {
         try std.testing.expectEqual(null, versionOf(page));
 }
 
+test "only old programs get deleted" {
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    for ([_][]const u8{ old_prefix ++ "1.exe", "ztop.exe", "notes.txt" }) |name| try temporary.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    const root = try temporary.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    deleteOld(io, root);
+    try std.testing.expectError(error.FileNotFound, temporary.dir.access(io, old_prefix ++ "1.exe", .{}));
+    try temporary.dir.access(io, "ztop.exe", .{});
+    try temporary.dir.access(io, "notes.txt", .{});
+}
+
 test "an update replaces the program, and a broken download keeps it" {
     const io = std.testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -158,7 +193,7 @@ test "an update replaces the program, and a broken download keeps it" {
     try std.testing.expectEqualStrings("old", try temporary.dir.readFileAlloc(io, "installed", arena, .limited(100)));
 
     try work.writeFile(io, .{ .sub_path = program, .data = "new" });
-    try std.testing.expect(try run(arena, io, work, &.{ "tar", "-czf", "good.tar.gz", program }) == .ok);
+    try std.testing.expect(try run(arena, io, work, &.{ try tool(arena, "tar"), "-czf", "good.tar.gz", program }) == .ok);
     try work.deleteFile(io, program);
     try std.testing.expectEqual(null, try install(arena, io, work, "good.tar.gz", path, root));
     try std.testing.expectEqualStrings("new", try temporary.dir.readFileAlloc(io, "installed", arena, .limited(100)));

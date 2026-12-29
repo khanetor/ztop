@@ -325,6 +325,37 @@ fn parseStat(pid: u32, text: []const u8) ?Process {
     };
 }
 
+/// The kernel cuts names to 15 bytes. The first argument usually has all of it, but a program can write its other
+/// arguments in there too. Those can contain passwords, so text with a space isn't used.
+fn wholeName(name: []const u8, arguments: []const u8) []const u8 {
+    const first = std.mem.sliceTo(arguments, 0);
+    const program = std.fs.path.basename(first);
+    const usable = name.len == 15 and std.mem.startsWith(u8, program, name) and std.mem.findScalar(u8, first, ' ') == null;
+    return if (usable) program else name;
+}
+
+/// Sends a signal through a handle of the process, because its pid could belong to another one a moment later.
+pub fn signal(io: Io, pid: u32, started: u64, value: linux.SIG) error{ Canceled, ProcessNotFound, PermissionDenied, Unexpected }!void {
+    const opened = linux.pidfd_open(@intCast(pid), 0);
+    const handle: ?linux.fd_t = switch (linux.errno(opened)) {
+        .SUCCESS => @intCast(opened),
+        .SRCH => return error.ProcessNotFound,
+        // Linux before 5.3 and some containers don't have it.
+        else => null,
+    };
+    defer if (handle) |fd| {
+        _ = linux.close(fd);
+    };
+    if (try start(io, pid) != started) return error.ProcessNotFound;
+    const fd = handle orelse return std.posix.kill(@intCast(pid), value);
+    return switch (linux.errno(linux.pidfd_send_signal(fd, value, null, 0))) {
+        .SUCCESS => {},
+        .SRCH => error.ProcessNotFound,
+        .PERM => error.PermissionDenied,
+        else => error.Unexpected,
+    };
+}
+
 pub fn processes(arena: Allocator, io: Io) Error![]Process {
     var result: std.ArrayList(Process) = .empty;
     var users: std.AutoHashMapUnmanaged(linux.uid_t, []const u8) = .empty;
@@ -336,9 +367,7 @@ pub fn processes(arena: Allocator, io: Io) Error![]Process {
         process.name = try arena.dupe(u8, process.name);
         process.uptime = (now -| process.start) / std.time.us_per_s;
         if (try read(io, buffer, "/proc/{d}/cmdline", .{pid})) |text| {
-            // The kernel cuts names to 15 bytes. The first argument usually has all of it.
-            const program = std.fs.path.basename(std.mem.sliceTo(text, 0));
-            if (process.name.len == 15 and std.mem.startsWith(u8, program, process.name)) process.name = try arena.dupe(u8, program);
+            process.name = try arena.dupe(u8, wholeName(process.name, text));
             const command = std.mem.trimEnd(u8, text, "\x00");
             std.mem.replaceScalar(u8, text, 0, ' ');
             process.command = try arena.dupe(u8, command);
@@ -396,6 +425,13 @@ test "memory, network and mount formats" {
     defer arena.deinit();
     try std.testing.expectEqualStrings("/media/My Disk\\", try unescape(arena.allocator(), "/media/My\\040Disk\\134"));
     try std.testing.expectEqualStrings("a\\04", try unescape(arena.allocator(), "a\\04"));
+}
+
+test "a cut name gets its end back, but never arguments" {
+    try std.testing.expectEqualStrings("systemd-journald", wholeName("systemd-journal", "/usr/lib/systemd/systemd-journald\x00-x\x00"));
+    try std.testing.expectEqualStrings("abcdefghijklmno", wholeName("abcdefghijklmno", "abcdefghijklmno --password=x\x00"));
+    try std.testing.expectEqualStrings("abcdefghijklmno", wholeName("abcdefghijklmno", "/bin/sh\x00abcdefghijklmnopq\x00"));
+    try std.testing.expectEqualStrings("short", wholeName("short", "shorter\x00"));
 }
 
 test "a process name can contain parentheses and spaces" {

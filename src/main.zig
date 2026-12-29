@@ -343,6 +343,8 @@ const Dashboard = struct {
     overlay: ?Overlay = null,
     overlay_arena: std.heap.ArenaAllocator,
     overlay_scroll: usize = 0,
+    /// The screen shows what will stop, and with which signal. Until then, Enter does nothing.
+    stop_shown: bool = false,
     redraw: bool = true,
     quit: bool = false,
 
@@ -617,6 +619,7 @@ const Dashboard = struct {
     fn open(self: *Dashboard, overlay: Overlay) void {
         self.overlay = overlay;
         self.overlay_scroll = 0;
+        self.stop_shown = false;
     }
 
     fn closeOverlay(self: *Dashboard) void {
@@ -634,7 +637,7 @@ const Dashboard = struct {
 
     fn pressOverlay(self: *Dashboard, key: vaxis.Key) !void {
         if (key.matchesAny(&.{ vaxis.Key.escape, 'q', '?' }, .{})) return self.closeOverlay();
-        if (self.overlay.? == .stop and key.matches(vaxis.Key.enter, .{})) return self.stopProcesses();
+        if (self.stop_shown and key.matches(vaxis.Key.enter, .{})) return self.stopProcesses();
         const page = self.size[1] -| 6;
         if (key.matches('g', .{})) self.moveOverlay(std.math.minInt(isize)) else if (listMove(key, page)) |delta| self.moveOverlay(delta);
     }
@@ -714,6 +717,7 @@ const Dashboard = struct {
     }
 
     fn drawOverlay(self: *Dashboard, win: vaxis.Window, arena: std.mem.Allocator) !void {
+        self.stop_shown = false;
         const overlay = self.overlay orelse return;
         if (win.width < 12 or win.height < 3) return;
         const palette = self.theme();
@@ -734,8 +738,7 @@ const Dashboard = struct {
         const hint = if (overlay == .stop) "Enter to send, Esc to cancel" else "Esc to close";
         if (outer.width > 60) borderLabel(outer, outer.width - @as(u16, @intCast(hint.len)) - 4, hint, palette.highlight);
 
-        // On a short screen the choices matter more than the question, which stays in the title.
-        const text_height = inner.height -| extra;
+        const text_height = if (overlay == .stop) @min(lines.len, @max(1, inner.height -| 1)) else inner.height;
         self.overlay_scroll = @min(self.overlay_scroll, lines.len -| text_height);
         const shown = lines[self.overlay_scroll..][0..@min(text_height, lines.len - self.overlay_scroll)];
         for (shown, 0..) |line, y| table.text(inner, 1, @intCast(y), inner.width - 1, line, .{ .fg = palette.text });
@@ -744,7 +747,8 @@ const Dashboard = struct {
             if (self.overlay_scroll + text_height < lines.len) table.text(inner, inner.width - 1, inner.height - 1, 1, "▼", .{ .fg = palette.highlight });
         }
         if (overlay != .stop) return;
-        const choices = @min(inner.height, processes.signals.len);
+        const choices = @min(inner.height -| text_height, processes.signals.len);
+        self.stop_shown = choices > 0 and text_height == lines.len;
         const first = overlay.stop.choice -| (choices -| 1);
         for (processes.signals[first..][0..choices], first..) |signal, i| {
             const chosen = i == overlay.stop.choice;
@@ -1092,6 +1096,18 @@ const TestDashboard = struct {
         try self.dashboard.press(.{ .codepoint = codepoint, .mods = mods });
     }
 
+    /// Draws one frame and returns its text.
+    fn draw(self: *TestDashboard, arena: std.mem.Allocator, w: u16, h: u16) ![]const u8 {
+        var screen: vaxis.Screen = try .init(arena, .{ .rows = h, .cols = w, .x_pixel = 0, .y_pixel = 0 });
+        try self.dashboard.draw(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = w, .height = h, .screen = &screen }, arena);
+        var text: std.ArrayList(u8) = .empty;
+        for (0..h) |y| {
+            for (0..w) |x| try text.appendSlice(arena, screen.readCell(@intCast(x), @intCast(y)).?.char.grapheme);
+            try text.append(arena, '\n');
+        }
+        return text.items;
+    }
+
     fn name(self: *TestDashboard, row: usize) []const u8 {
         return self.dashboard.procs.rows[row][1].text;
     }
@@ -1172,10 +1188,35 @@ test "stopping asks first and reports processes that are gone" {
     try std.testing.expectEqual(1, stop.targets.len);
     try t.key(vaxis.Key.escape, .{});
     try std.testing.expectEqual(null, t.dashboard.overlay);
-    // No system has a process with this pid and start time.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     try t.keys("dd");
     try t.key(vaxis.Key.enter, .{});
+    try std.testing.expect(t.dashboard.overlay.? == .stop);
+    _ = try t.draw(arena.allocator(), 80, 24);
+    // No system has a process with this pid and start time.
+    try t.key(vaxis.Key.enter, .{});
     try std.testing.expect(std.mem.endsWith(u8, t.dashboard.overlay.?.text.body, "It has already ended."));
+}
+
+test "Enter only stops a process that the screen names" {
+    var t: TestDashboard = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (0..30) |h| for ([_]u16{ 1, 11, 12, 20, 45, 80 }) |w| {
+        _ = arena.reset(.retain_capacity);
+        try t.keys("dd");
+        const screen = try t.draw(arena.allocator(), w, @intCast(h));
+        try t.key(vaxis.Key.enter, .{});
+        const sent = t.dashboard.overlay.? == .text;
+        const named = std.mem.find(u8, screen, "Stop Google Chrome (4000001)?") != null and std.mem.find(u8, screen, processes.signals[0].name) != null;
+        if (w >= 45) try std.testing.expectEqual(h >= 4, sent);
+        if (w >= 45 and sent) try std.testing.expect(named);
+        if (w < 12) try std.testing.expect(!sent);
+        try t.key(vaxis.Key.escape, .{});
+    };
 }
 
 test "tabs, zoom and freeze" {
@@ -1210,9 +1251,7 @@ test "every view draws at every size" {
         for (0..44) |h| for ([_]u16{ 0, 1, 2, 5, 11, 12, 20, 24, 40, 63, 64, 65, 80, 100, 160, 260 }) |w| for (panels) |panel| {
             if (t.dashboard.expanded) t.dashboard.focus = panel else if (panel != .cpu) continue;
             _ = arena.reset(.retain_capacity);
-            var screen: vaxis.Screen = try .init(arena.allocator(), .{ .rows = @intCast(h), .cols = w, .x_pixel = 0, .y_pixel = 0 });
-            const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = w, .height = @intCast(h), .screen = &screen };
-            try t.dashboard.draw(win, arena.allocator());
+            _ = try t.draw(arena.allocator(), w, @intCast(h));
         };
     }
 }

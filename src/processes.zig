@@ -136,6 +136,8 @@ pub const signals: []const Signal = if (builtin.os.tag == .windows) &.{
 /// Sends a signal, unless the pid now belongs to a different process than the one with this start time.
 pub fn send(io: std.Io, pid: u32, start: u64, signal: Signal) error{ Canceled, ProcessNotFound, PermissionDenied, Unexpected }!void {
     if (builtin.os.tag == .windows) return system.terminate(pid, start);
+    if (builtin.os.tag == .linux) return system.signal(io, pid, start, signal.value);
+    // macOS can only signal a pid, so another process could still take it between these two lines.
     if (try system.start(io, pid) != start) return error.ProcessNotFound;
     try std.posix.kill(@intCast(pid), signal.value);
 }
