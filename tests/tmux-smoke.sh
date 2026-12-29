@@ -1,67 +1,112 @@
 #!/bin/sh
+# Drives ztop in a real terminal. Tests another build with ZTOP=path/to/ztop.
 set -eu
 
 cd "$(dirname "$0")/.."
-zig build
+[ -n "${ZTOP:-}" ] || zig build
 scratch=$(mktemp -d /tmp/ztop-smoke.XXXXXX)
-session() { tmux -S "$scratch/tmux" "$@"; }
+# The copy has a name that no other process has, so the test can safely stop it.
+cp "${ZTOP:-zig-out/bin/ztop}" "$scratch/ztop"
+cp "$scratch/ztop" "$scratch/ztopvictim"
+session() { tmux -S "$scratch/tmux" -f /dev/null "$@"; }
 cleanup() {
     session kill-server 2>/dev/null || true
     rm -rf "$scratch"
 }
 trap cleanup EXIT
 
-screen_has() {
-    for _ in $(seq 1 40); do
-        if session capture-pane -pt smoke | grep -Fq -- "$1"; then return; fi
-        sleep .15
-    done
-    printf 'Missing screen text: %s\n' "$1" >&2
-    session capture-pane -pt smoke >&2
+fail() {
+    printf '%s\n' "$1" >&2
+    session capture-pane -pt smoke >&2 || true
     exit 1
 }
+screen_has() {
+    for _ in $(seq 1 40); do
+        if session capture-pane -pt smoke | grep -Eq -- "$1"; then return; fi
+        sleep .15
+    done
+    fail "Missing screen text: $1"
+}
+screen_lacks() {
+    for _ in $(seq 1 40); do
+        if ! session capture-pane -pt smoke | grep -Eq -- "$1"; then return; fi
+        sleep .15
+    done
+    fail "Unexpected screen text: $1"
+}
+ended() {
+    for _ in $(seq 1 40); do
+        if ! session has-session -t "$1" 2>/dev/null; then return; fi
+        sleep .15
+    done
+    fail "Still running: $1"
+}
+# A terminal reads Esc and a key right after it as Alt and that key, so each key gets its own moment.
+keys() {
+    for key in "$@"; do
+        session send-keys -t smoke "$key"
+        sleep .1
+    done
+}
 
-session -f /dev/null new-session -d -x 80 -y 24 -s smoke 'exec ./zig-out/bin/ztop'
-for title in '┌ CPU' '┌ Memory' '┌ GPU / Neural Engine' '┌ Temperatures' '┌ Disks' '┌ Network' '┌ Processes' 'RX:' '60s'; do
+session new-session -d -x 80 -y 24 -s victim "exec $scratch/ztopvictim"
+session new-session -d -x 80 -y 24 -s smoke "exec $scratch/ztop"
+for title in '┌ CPU' '┌ Memory' '┌ GPU' '┌ Temperatures' '┌ Disks' '┌ Network' '┌ Processes' 'RX:' '60s'; do
     screen_has "$title"
 done
-session send-keys -t smoke e
+keys e
 screen_has 'Esc to go back'
-session send-keys -t smoke m
-screen_has 'Mem%(m)▼'
-session send-keys -t smoke Escape
+keys m
+screen_has 'Mem%\(m\)▼'
+keys Escape
 screen_has '┌ Network'
 session resize-window -t smoke -x 45 -y 12
 screen_has 'Enlarge for graphs'
 screen_has 'GPU:'
-session resize-window -t smoke -x 120 -y 34
+session resize-window -t smoke -x 150 -y 44
 screen_has '┌ Memory'
-session send-keys -t smoke /
-session send-keys -t smoke -l LAUNCHD
-screen_has '> LAUNCHD'
-screen_has '│1       launchd '
+
+keys '?'
+screen_has '┌ Help'
+keys Escape
+screen_lacks '┌ Help'
+keys f
+screen_has 'Frozen'
+keys f
+screen_lacks 'Frozen'
+keys K l
+screen_has 'Write:'
+keys -
+screen_has '75s'
+keys J
+
+keys /
+session send-keys -t smoke -l ZTOPVICTIM
+screen_has '> ZTOPVICTIM'
+screen_has '│[0-9]+ +ztopvictim '
 session send-keys -t smoke -l q
 screen_has 'No matching processes'
-session send-keys -t smoke BSpace Enter
-screen_has '│1       launchd '
-session send-keys -t smoke Escape
-for _ in $(seq 1 20); do
-    session capture-pane -pt smoke | grep -Fq '> LAUNCHD' || break
-    sleep .15
-done
-if session capture-pane -pt smoke | grep -Fq '> LAUNCHD'; then
-    printf 'Esc did not clear the search.\n' >&2
-    exit 1
-fi
-session send-keys -t smoke C-c
-for _ in $(seq 1 20); do
-    session has-session -t smoke 2>/dev/null || break
-    sleep .15
-done
-if session has-session -t smoke 2>/dev/null; then
-    printf 'Dashboard did not exit on Ctrl-C.\n' >&2
-    exit 1
-fi
+keys BSpace Enter
+screen_has '│[0-9]+ +ztopvictim '
+keys t
+screen_has '─ ztopvictim '
+keys a
+screen_has 'Count\(p\)'
+screen_has '│1 +ztopvictim '
+keys a w
+screen_has 'Command of ztopvictim'
+keys Escape d d
+screen_has 'Stop ztopvictim \([0-9]+\)\?'
+keys Escape
+screen_lacks 'Stop ztopvictim'
+session has-session -t victim || fail 'Esc stopped the process.'
+keys d d Enter
+ended victim
+screen_has 'No matching processes'
+keys Escape
+screen_lacks '> ZTOPVICTIM'
+keys C-c
+ended smoke
 
 # The Memory panel is unfocused, so its border has the theme's text color: ANSI 37 when dark, 30 when light.
 border_is() {
@@ -75,14 +120,20 @@ border_is() {
 start() {
     name=$1 background=$2
     shift 2
-    session -f /dev/null new-session -d -x 120 -y 34 -s "$name" 'exec sleep 60'
+    session new-session -d -x 120 -y 34 -s "$name" 'exec sleep 60'
     session set-option -t "$name" window-style "bg=$background"
-    session respawn-pane -k -t "$name" "exec env -u COLORTERM ./zig-out/bin/ztop $*"
+    session respawn-pane -k -t "$name" "exec env -u COLORTERM $scratch/ztop $*"
 }
 start auto-light '#ffffff'
 border_is auto-light 30
-session set-option -t auto-light window-style 'bg=#1d2021'
-border_is auto-light 37
+# Older versions of tmux don't tell programs that the theme changed.
+case $(tmux -V) in
+    'tmux 3.'[0-5]*) printf 'Skipped the live theme change: it needs tmux 3.6.\n' ;;
+    *)
+        session set-option -t auto-light window-style 'bg=#1d2021'
+        border_is auto-light 37
+        ;;
+esac
 start auto-dark '#1d2021'
 border_is auto-dark 37
 start forced-light '#1d2021' --theme light

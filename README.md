@@ -1,22 +1,58 @@
 # ztop
 
-A [bottom](https://github.com/ClementTsang/bottom)-inspired system monitor for macOS, written in Zig with libvaxis.
+A [bottom](https://github.com/ClementTsang/bottom)-inspired system monitor for the terminal, written in Zig with libvaxis. It runs on macOS, Linux and Windows.
+
+It shows CPU use per core, memory, GPU, temperatures, disks, network, battery and processes, and Apple's Neural Engine on a Mac. Use a terminal of at least 64 columns by 20 rows for all panels.
+
+## Build
+
+Needs Zig 0.17.1, and on a Mac the Xcode Command Line Tools.
 
 ```sh
-zig build run
-```
-
-The default dashboard puts per-core CPU history across the top, memory, GPU/Neural Engine, temperatures and disks in the middle, and network history beside the process table at the bottom. Graphs show the last 60 seconds. Use a terminal at least 64 columns by 20 rows for the full dashboard.
-
-- `Tab` / `Shift-Tab` or click a panel to focus it. `e` expands it; `Esc` restores the dashboard.
-- Use `j` / `k`, the arrow keys, or the mouse wheel in a table. The process table starts focused; `c`, `m`, `n`, and `p` sort by CPU, memory, name, and PID. You can also click a column header to sort.
-- `/` searches processes by name, ignoring case. The list filters as you type. `Enter` or `Esc` closes the search and keeps the filter, which stays visible under the list; `Esc` again clears it, and `Ctrl-U` clears it while typing.
-- Colors follow the terminal's background: dark for night mode, light for day. They switch live in terminals that report theme changes. Force one with `ztop --theme dark` or `ztop --theme light`.
-- `q` or `Ctrl-C` quits. Sends no signals to other processes.
-
-Requires Zig 0.17.1 and the macOS SDK (Xcode Command Line Tools). No `sudo` needed. GPU utilization is the busiest device with an IOKit utilization counter. **ANE BW** is a bandwidth-activity proxy: the share of Apple Neural Engine bandwidth samples above the lowest bucket on the busiest lane. It is not compute utilization. These readings and temperature sensors vary by Mac and macOS version; unavailable values show `N/A`. Network totals exclude loopback and may count tunneled traffic on more than one interface.
-
-```sh
+zig build run                         # try it
+zig build -Doptimize=ReleaseSafe      # the program is in zig-out/bin
 zig build test
-sh tests/tmux-smoke.sh   # optional; requires tmux
+sh tests/tmux-smoke.sh                # drives ztop in a real terminal, needs tmux
 ```
+
+GitHub Actions builds and tests every push on all three systems. Each run has the programs to download. macOS blocks downloaded programs that aren't notarized, so run `xattr -d com.apple.quarantine ztop` once.
+
+## Keys
+
+Press `?` in ztop for the full list.
+
+| Keys | |
+|---|---|
+| `Tab`, `Shift`/`Ctrl` + arrows, `H J K L` | Move between panels |
+| `j k`, arrows, `gg G`, `Ctrl-d Ctrl-u` | Move in a list |
+| `h l`, left and right | Switch to the graph of Disks or Temperatures and back |
+| `e`, `Esc` | Expand a panel, go back |
+| `+ - =`, mouse wheel | Zoom a graph from 30 seconds to 10 minutes, reset |
+| `f` | Freeze the screen. The graphs keep recording |
+| `/` | Search processes by name. `Enter` keeps the filter, `Esc` clears it |
+| `c m n p`, `I` | Sort processes, reverse |
+| `t`, `a` | Process tree, one row per app name |
+| `%`, `P`, `w` | Memory in bytes, full commands, read one command |
+| `dd`, `F9` | Stop a process, with a choice of signal |
+
+Expand the process panel to see all its columns: disk use, user, state, uptime, threads, virtual memory and priority.
+
+Colors follow the background of the terminal. Force them with `ztop --theme dark` or `ztop --theme light`.
+
+## What each system reports
+
+No system needs `sudo`. Values that aren't available show as `N/A`.
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| GPU | Yes | AMD only | No |
+| Neural Engine | Yes | – | – |
+| Temperatures | Yes | Yes | No |
+| Battery | Yes | Yes | Yes, without health |
+| Load average | Yes | Yes | No |
+| Threads and disk use of other users' processes | No | Threads only | Yes, with permission |
+
+- **ANE BW** is how often the Neural Engine moves data, not how busy it is. The usual energy counter stays at zero on an M4 Pro.
+- Network totals leave out loopback. Traffic through a VPN or a bridge can count twice.
+- Linux lists filesystems on a `/dev` device, so not ZFS.
+- Windows reports memory that programs reserved. **Swap** is the part of it that doesn't fit in RAM.
