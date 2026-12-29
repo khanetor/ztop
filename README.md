@@ -23,6 +23,7 @@ mkdir -p ~/.local/bin && curl -fsSL https://github.com/khanetor/ztop/releases/la
 ```powershell
 curl.exe -fsSLo "$env:TEMP\ztop.tar.gz" https://github.com/khanetor/ztop/releases/latest/download/ztop-windows-x86_64.tar.gz
 tar -xzf "$env:TEMP\ztop.tar.gz" -C "$env:LOCALAPPDATA\Microsoft\WindowsApps" ztop.exe
+Remove-Item "$env:TEMP\ztop.tar.gz"
 ```
 
 Then run `ztop`. If macOS or Linux can't find it, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc` and open a new terminal.
@@ -38,6 +39,25 @@ ztop uninstall
 
 ztop keeps no settings or other files, so uninstalling only removes the program. Version 0.1.0 doesn't have these commands yet: run the install command again to update it.
 
+## For scripts and AI agents
+
+`ztop headless` prints one snapshot of the system as JSON instead of opening the dashboard. It takes about two seconds, because it measures loads and speeds in between. Use `--filter` to get only what you need:
+
+```sh
+ztop headless --filter=cpu,memory
+```
+
+```json
+{"cpu":{"percent":6.2,"cores_percent":[28.6,24,13.1],"load_average":[3.61,4.16,8.83]},"memory":{"percent":64.5,"used_bytes":33246494720,"total_bytes":51539607552,"swap_used_bytes":0,"swap_total_bytes":0}}
+```
+
+The parts are `cpu`, `memory`, `gpu`, `temperatures`, `disks`, `network`, `battery` and `processes`.
+
+- Values that the system doesn't report are `null`.
+- `processes` has the number of processes, and the ten that use the most CPU and memory. `cpu_percent` is a share of all cores.
+- Full commands are left out, because they can contain passwords.
+- An unknown name in the filter prints the valid ones and ends with exit code 2.
+
 ## Build
 
 Needs Zig 0.17.1, and on a Mac the Xcode Command Line Tools.
@@ -52,7 +72,7 @@ sh tests/tmux-smoke.sh                # drives ztop in a real terminal, needs tm
 GitHub Actions builds and tests every push on all three systems. To publish a release, set the version in `build.zig.zon`, commit, then push a tag with the same number:
 
 ```sh
-git tag -m 'ztop 0.1.2' v0.1.2
+git tag -m 'ztop 0.2.1' v0.2.1
 git push --follow-tags
 ```
 

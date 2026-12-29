@@ -3,6 +3,7 @@ const vaxis = @import("vaxis");
 const metrics = @import("metrics.zig");
 const platform = @import("platform.zig");
 const chart = @import("chart.zig");
+const headless = @import("headless.zig");
 const processes = @import("processes.zig");
 const table = @import("table.zig");
 const update = @import("update.zig");
@@ -29,6 +30,20 @@ pub fn main(init: std.process.Init) !void {
                     std.process.exit(1);
                 },
             }
+        },
+        .headless => |parts| {
+            var buffer: [4096]u8 = undefined;
+            var output = std.Io.File.stdout().writer(init.io, &buffer);
+            headless.run(init.gpa, init.io, parts, &output.interface) catch |err| {
+                // The reader has seen enough, as with `ztop headless | head`.
+                if (output.err) |cause| if (cause == error.BrokenPipe) return;
+                return err;
+            };
+            return;
+        },
+        .unknown_part => |name| {
+            try std.Io.File.stderr().writeStreamingAll(init.io, try std.fmt.allocPrint(init.arena.allocator(), "Unknown name in --filter: '{s}'. Choose from {s}.\n", .{ name, part_names }));
+            std.process.exit(2);
         },
         .invalid => {
             try std.Io.File.stderr().writeStreamingAll(init.io, usage);
@@ -112,13 +127,25 @@ fn ended(err: anyerror) anyerror!void {
     if (err != error.EndOfStream) return err;
 }
 
+const part_names = blk: {
+    var names: []const u8 = "";
+    for (std.enums.values(headless.Part)) |part| names = names ++ (if (names.len > 0) ", " else "") ++ @tagName(part);
+    break :blk names;
+};
+
 const usage =
     \\Usage: ztop [--theme auto|dark|light]
+    \\       ztop headless [--filter=NAMES]
     \\       ztop update      install the newest version
     \\       ztop uninstall   remove ztop
     \\       ztop --version
     \\
     \\  --theme  Colors for a dark or light terminal. The default, auto, follows the terminal's background.
+    \\
+    \\  headless  Print one snapshot as JSON, for scripts and AI agents. It takes about two seconds.
+    \\  --filter  Only these parts, separated by commas:
+++ " " ++ part_names ++
+    \\
     \\
     \\Press ? while ztop runs to see all keys, and q to quit.
     \\
@@ -164,7 +191,7 @@ const help =
     \\  s t                     sort Temperatures by sensor or value
 ;
 
-const Args = union(enum) { run: Theme.Mode, help, version, update, uninstall, invalid };
+const Args = union(enum) { run: Theme.Mode, help, version, update, uninstall, headless: headless.Parts, unknown_part: []const u8, invalid };
 
 fn parseArgs(args: []const []const u8) Args {
     if (args.len == 0) return .{ .run = .auto };
@@ -174,13 +201,20 @@ fn parseArgs(args: []const []const u8) Args {
         .{ "update", .update },     .{ "uninstall", .uninstall },
     });
     if (args.len == 1) if (commands.get(args[0])) |command| return command;
-    const name = if (args.len == 2 and std.mem.eql(u8, args[0], "--theme"))
-        args[1]
-    else if (args.len == 1 and std.mem.startsWith(u8, args[0], "--theme="))
-        args[0]["--theme=".len..]
-    else
-        return .invalid;
-    return .{ .run = std.meta.stringToEnum(Theme.Mode, name) orelse return .invalid };
+    if (std.mem.eql(u8, args[0], "headless")) {
+        if (args.len == 1) return .{ .headless = .full };
+        return switch (headless.parseFilter(option(args[1..], "--filter") orelse return .invalid)) {
+            .parts => |parts| .{ .headless = parts },
+            .unknown => |name| .{ .unknown_part = name },
+        };
+    }
+    return .{ .run = std.meta.stringToEnum(Theme.Mode, option(args, "--theme") orelse return .invalid) orelse return .invalid };
+}
+
+/// The value of the only option, written as `--name value` or `--name=value`.
+fn option(args: []const []const u8, comptime name: []const u8) ?[]const u8 {
+    if (args.len == 2 and std.mem.eql(u8, args[0], name)) return args[1];
+    return if (args.len == 1) std.mem.cutPrefix(u8, args[0], name ++ "=") else null;
 }
 
 const dim: vaxis.Cell.Style = .{ .dim = true };
@@ -1010,6 +1044,11 @@ test "arguments" {
     try std.testing.expectEqual(Args.update, parseArgs(&.{"update"}));
     try std.testing.expectEqual(Args.uninstall, parseArgs(&.{"uninstall"}));
     try std.testing.expectEqual(Args.invalid, parseArgs(&.{ "uninstall", "--help" }));
+    try std.testing.expect(parseArgs(&.{"headless"}).headless.eql(.full));
+    try std.testing.expect(parseArgs(&.{ "headless", "--filter=cpu,gpu" }).headless.eql(.initMany(&.{ .cpu, .gpu })));
+    try std.testing.expect(parseArgs(&.{ "headless", "--filter", "memory" }).headless.eql(.initOne(.memory)));
+    try std.testing.expectEqualStrings("fan", parseArgs(&.{ "headless", "--filter=fan" }).unknown_part);
+    try std.testing.expectEqual(Args.invalid, parseArgs(&.{ "headless", "--theme=dark" }));
     try std.testing.expectEqual(Args.invalid, parseArgs(&.{ "--theme", "sepia" }));
     try std.testing.expectEqual(Args.invalid, parseArgs(&.{"--theme"}));
 }
@@ -1181,6 +1220,7 @@ test "every view draws at every size" {
 test {
     _ = Theme;
     _ = chart;
+    _ = headless;
     _ = metrics;
     _ = platform;
     _ = processes;

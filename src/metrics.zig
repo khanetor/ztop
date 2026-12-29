@@ -112,7 +112,7 @@ pub const Sampler = struct {
         }
     }
 
-    fn collect(self: *Sampler, now: std.Io.Timestamp) !*Snapshot {
+    pub fn collect(self: *Sampler, now: std.Io.Timestamp) !*Snapshot {
         const snapshot = try self.gpa.create(Snapshot);
         snapshot.* = .{ .arena = .init(self.gpa), .sample = .{ .time = now } };
         errdefer snapshot.destroy();

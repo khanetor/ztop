@@ -43,6 +43,12 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = macOS ]; then brew install --quiet tmux; else sudo apt-get install -qy tmux; fi
           ZTOP=zig-out/bin/ztop sh tests/tmux-smoke.sh
+      - name: Read a snapshot
+        run: |
+          zig-out/bin/ztop headless > snapshot.json
+          jq . snapshot.json
+          jq -e '.cpu.percent != null and .memory.used_bytes > 0 and .network.received_bytes_per_second != null and (.disks.mounts | length) > 0 and (.processes.top_cpu | length) == 10' snapshot.json
+          zig-out/bin/ztop headless --filter=memory,gpu | jq -e 'keys == ["gpu", "memory"]'
       - name: Check that the tag matches the version
         if: startsWith(github.ref, 'refs/tags/v')
         run: test "$(zig-out/bin/ztop --version)" = "ztop ${GITHUB_REF_NAME#v}"
@@ -95,7 +101,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           NOTES: |
-            [How to install ztop](https://github.com/khanetor/ztop#install) on macOS, Linux and Windows. If you have 0.1.1 or later, run `ztop update`.
+            [How to install ztop](https://github.com/khanetor/ztop#install) on macOS, Linux and Windows. If you already have it, run `ztop update`. Version 0.1.0 needs the install command once more.
 
             - **macOS:** Apple silicon, macOS 13 or later. If you download it with a browser, macOS blocks it until you run `xattr -d com.apple.quarantine ztop`.
             - **Linux:** x86-64, any distribution.
