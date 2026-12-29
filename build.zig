@@ -18,7 +18,12 @@ pub fn build(b: *std.Build) void {
             app.linkFramework("IOKit", .{});
             app.linkSystemLibrary("IOReport", .{});
         },
-        else => @panic("ztop currently supports only macOS"),
+        .linux => app.addCSourceFile(.{ .file = b.path("src/linux.c") }),
+        .windows => {
+            app.addCSourceFile(.{ .file = b.path("src/windows.c") });
+            for ([_][]const u8{ "advapi32", "iphlpapi", "ntdll", "powrprof" }) |library| app.linkSystemLibrary(library, .{});
+        },
+        else => @panic("ztop supports macOS, Linux and Windows"),
     }
     const exe = b.addExecutable(.{ .name = "ztop", .root_module = app });
     b.installArtifact(exe);
