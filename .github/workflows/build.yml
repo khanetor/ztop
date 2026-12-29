@@ -43,9 +43,9 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = macOS ]; then brew install --quiet tmux; else sudo apt-get install -qy tmux; fi
           ZTOP=zig-out/bin/ztop sh tests/tmux-smoke.sh
-      - name: Check that ztop starts
-        if: runner.os == 'Windows'
-        run: zig-out/bin/ztop.exe --help
+      - name: Check that the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "$(zig-out/bin/ztop --version)" = "ztop ${GITHUB_REF_NAME#v}"
       # A tar file keeps the program executable, which a plain upload doesn't.
       - run: tar -czf ztop-${{ matrix.name }}.tar.gz -C zig-out/bin ztop${{ runner.os == 'Windows' && '.exe' || '' }} -C ../.. LICENSE THIRD-PARTY-NOTICES.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -53,6 +53,29 @@ jobs:
           path: ztop-${{ matrix.name }}.tar.gz
           archive: false
           if-no-files-found: error
+      - name: Install ztop with the commands in the README
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $apps = "$env:LOCALAPPDATA\Microsoft\WindowsApps"
+          New-Item -Force -ItemType Directory $apps | Out-Null
+          $commands = ((Get-Content README.md -Raw) -split '```powershell')[1] -split '```'
+          Invoke-Expression $commands[0]
+          & "$apps\ztop.exe" --help
+      # Comes last, because it builds an old version, which has something to update to.
+      - name: Uninstall and update ztop
+        run: |
+          perl -pi -e 's/\.version = ".*?"/.version = "0.0.1"/' build.zig.zon
+          zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline --prefix installed
+          cd installed/bin
+          exe=${{ runner.os == 'Windows' && '.exe' || '' }}
+          cp "ztop$exe" "copy$exe"
+          ./copy uninstall
+          test ! -e "copy$exe"
+          cp "ztop$exe" old
+          ./ztop update
+          ./ztop --help
+          ! cmp -s "ztop$exe" old
 
   release:
     name: Publish the release
@@ -72,8 +95,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           NOTES: |
-            Download the file for your system, unpack it and run `ztop`.
+            [How to install ztop](https://github.com/khanetor/ztop#install) on macOS, Linux and Windows. If you have 0.1.1 or later, run `ztop update`.
 
-            - **macOS:** Apple silicon, macOS 13 or later. The program isn't notarized, so run `xattr -d com.apple.quarantine ztop` once.
+            - **macOS:** Apple silicon, macOS 13 or later. If you download it with a browser, macOS blocks it until you run `xattr -d com.apple.quarantine ztop`.
             - **Linux:** x86-64, any distribution.
             - **Windows:** x86-64. GPU use and temperatures aren't available.

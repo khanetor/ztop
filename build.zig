@@ -11,6 +11,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
     });
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    app.addOptions("build", options);
     switch (target.result.os.tag) {
         .macos => {
             const c = importC(b, app, &.{

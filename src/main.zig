@@ -5,6 +5,7 @@ const platform = @import("platform.zig");
 const chart = @import("chart.zig");
 const processes = @import("processes.zig");
 const table = @import("table.zig");
+const update = @import("update.zig");
 const view = @import("view.zig");
 const Theme = @import("theme.zig");
 const Color = vaxis.Cell.Color;
@@ -18,6 +19,17 @@ pub fn main(init: std.process.Init) !void {
     const mode = switch (parseArgs(args[@min(1, args.len)..])) {
         .run => |mode| mode,
         .help => return std.Io.File.stdout().writeStreamingAll(init.io, usage),
+        .version => return std.Io.File.stdout().writeStreamingAll(init.io, "ztop " ++ update.version ++ "\n"),
+        .update, .uninstall => |_, command| {
+            const change = if (command == .update) &update.update else &update.uninstall;
+            switch (try change(init.arena.allocator(), init.io, init.environ_map.get("TEMP"))) {
+                .ok => |message| return std.Io.File.stdout().writeStreamingAll(init.io, message),
+                .failed => |message| {
+                    try std.Io.File.stderr().writeStreamingAll(init.io, message);
+                    std.process.exit(1);
+                },
+            }
+        },
         .invalid => {
             try std.Io.File.stderr().writeStreamingAll(init.io, usage);
             std.process.exit(2);
@@ -102,6 +114,9 @@ fn ended(err: anyerror) anyerror!void {
 
 const usage =
     \\Usage: ztop [--theme auto|dark|light]
+    \\       ztop update      install the newest version
+    \\       ztop uninstall   remove ztop
+    \\       ztop --version
     \\
     \\  --theme  Colors for a dark or light terminal. The default, auto, follows the terminal's background.
     \\
@@ -149,11 +164,16 @@ const help =
     \\  s t                     sort Temperatures by sensor or value
 ;
 
-const Args = union(enum) { run: Theme.Mode, help, invalid };
+const Args = union(enum) { run: Theme.Mode, help, version, update, uninstall, invalid };
 
 fn parseArgs(args: []const []const u8) Args {
     if (args.len == 0) return .{ .run = .auto };
-    if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) return .help;
+    const commands = std.StaticStringMap(Args).initComptime(.{
+        .{ "--help", .help },       .{ "-h", .help },
+        .{ "--version", .version }, .{ "-V", .version },
+        .{ "update", .update },     .{ "uninstall", .uninstall },
+    });
+    if (args.len == 1) if (commands.get(args[0])) |command| return command;
     const name = if (args.len == 2 and std.mem.eql(u8, args[0], "--theme"))
         args[1]
     else if (args.len == 1 and std.mem.startsWith(u8, args[0], "--theme="))
@@ -981,11 +1001,15 @@ test "direction keys reach every panel" {
     try std.testing.expectEqual(null, neighbor(layout(120, 40, false), .cpu, .right));
 }
 
-test "theme arguments" {
+test "arguments" {
     try std.testing.expectEqual(Args{ .run = .auto }, parseArgs(&.{}));
     try std.testing.expectEqual(Args{ .run = .light }, parseArgs(&.{ "--theme", "light" }));
     try std.testing.expectEqual(Args{ .run = .dark }, parseArgs(&.{"--theme=dark"}));
     try std.testing.expectEqual(Args.help, parseArgs(&.{"-h"}));
+    try std.testing.expectEqual(Args.version, parseArgs(&.{"--version"}));
+    try std.testing.expectEqual(Args.update, parseArgs(&.{"update"}));
+    try std.testing.expectEqual(Args.uninstall, parseArgs(&.{"uninstall"}));
+    try std.testing.expectEqual(Args.invalid, parseArgs(&.{ "uninstall", "--help" }));
     try std.testing.expectEqual(Args.invalid, parseArgs(&.{ "--theme", "sepia" }));
     try std.testing.expectEqual(Args.invalid, parseArgs(&.{"--theme"}));
 }
@@ -1161,5 +1185,6 @@ test {
     _ = platform;
     _ = processes;
     _ = table;
+    _ = update;
     _ = view;
 }

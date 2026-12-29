@@ -6,9 +6,37 @@ It shows CPU use per core, memory, GPU, temperatures, disks, network, battery an
 
 ## Install
 
-Download the file for your system from [Releases](https://github.com/khanetor/ztop/releases), unpack it with `tar -xzf` and run `ztop`. There are programs for Macs with Apple silicon (macOS 13 or later), and for Linux and Windows on x86-64.
+**macOS** (Apple silicon, macOS 13 or later)
 
-macOS blocks downloaded programs that aren't notarized, so run `xattr -d com.apple.quarantine ztop` once.
+```sh
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/khanetor/ztop/releases/latest/download/ztop-macos-arm64.tar.gz | tar -xz -C ~/.local/bin ztop
+```
+
+**Linux** (x86-64)
+
+```sh
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/khanetor/ztop/releases/latest/download/ztop-linux-x86_64.tar.gz | tar -xz -C ~/.local/bin ztop
+```
+
+**Windows** (x86-64, in PowerShell)
+
+```powershell
+curl.exe -fsSLo "$env:TEMP\ztop.tar.gz" https://github.com/khanetor/ztop/releases/latest/download/ztop-windows-x86_64.tar.gz
+tar -xzf "$env:TEMP\ztop.tar.gz" -C "$env:LOCALAPPDATA\Microsoft\WindowsApps" ztop.exe
+```
+
+Then run `ztop`. If macOS or Linux can't find it, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc` and open a new terminal.
+
+You can also download the files from [Releases](https://github.com/khanetor/ztop/releases). macOS blocks programs from a browser that Apple hasn't checked, until you run `xattr -d com.apple.quarantine ztop`. On other systems, [build it](#build).
+
+## Update and uninstall
+
+```sh
+ztop update
+ztop uninstall
+```
+
+ztop keeps no settings or other files, so uninstalling only removes the program. Version 0.1.0 doesn't have these commands yet: run the install command again to update it.
 
 ## Build
 
@@ -24,8 +52,8 @@ sh tests/tmux-smoke.sh                # drives ztop in a real terminal, needs tm
 GitHub Actions builds and tests every push on all three systems. To publish a release, set the version in `build.zig.zon`, commit, then push a tag with the same number:
 
 ```sh
-git tag -m 'ztop 0.1.0' v0.1.0
-git push origin main v0.1.0
+git tag -m 'ztop 0.1.2' v0.1.2
+git push --follow-tags
 ```
 
 ## Keys
