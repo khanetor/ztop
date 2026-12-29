@@ -2,7 +2,11 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const metrics = @import("metrics.zig");
-const processes = @import("processes.zig");
+const chart = @import("chart.zig");
+const table = @import("table.zig");
+const Color = vaxis.Cell.Color;
+const Table = table.Table;
+const Value = table.Value;
 
 pub const std_options: std.Options = .{ .log_level = .warn };
 
@@ -11,66 +15,176 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1) {
         if (args.len != 2 or (!std.mem.eql(u8, args[1], "--help") and !std.mem.eql(u8, args[1], "-h")))
             return error.InvalidArgument;
-        try std.Io.File.stdout().writeStreamingAll(init.io, "Usage: ztop\nLive system monitor. Press q or Ctrl-C to quit.\n");
+        try std.Io.File.stdout().writeStreamingAll(init.io, "Usage: ztop\nTab: select panel   e/Esc: expand/restore   q: quit\n");
         return;
     }
+    var sampler = metrics.Sampler.init(init.gpa, init.io);
+    defer sampler.deinit();
+    var collect = try init.io.concurrent(metrics.Sampler.run, .{&sampler});
+    defer collect.cancel(init.io) catch {};
+
     var buffer: [4096]u8 = undefined;
     var app = try vxfw.App.init(init.io, init.gpa, init.environ_map, &buffer);
     defer app.deinit();
-    var dashboard: Dashboard = .{ .process_arena = .init(init.gpa) };
-    defer dashboard.process_arena.deinit();
+    var dashboard: Dashboard = .{ .sampler = &sampler };
+    defer if (dashboard.snapshot) |snapshot| snapshot.destroy();
     try app.run(dashboard.widget(), .{ .framerate = 30 });
 }
 
-const accent: vaxis.Cell.Style = .{ .fg = .{ .index = 6 }, .bold = true };
-const muted: vaxis.Cell.Style = .{ .dim = true };
+const blue = table.blue;
+const gray = table.gray;
+const cyan: Color = .{ .index = 14 };
+const green: Color = .{ .index = 10 };
+const yellow: Color = .{ .index = 11 };
+const magenta: Color = .{ .index = 13 };
+const dim: vaxis.Cell.Style = .{ .dim = true };
+const core_colors = [_]Color{ .{ .index = 1 }, green, yellow, blue, magenta, cyan, .{ .index = 9 }, .{ .index = 2 } };
+
+const cpu_columns: []const table.Column = &.{
+    .{ .title = "CPU", .width = 4, .flex = true },
+    .{ .title = "Use", .width = 7 },
+};
+const temp_columns: []const table.Column = &.{
+    .{ .title = "Sensor", .key = 's', .width = 9, .flex = true },
+    .{ .title = "Temp", .key = 't', .width = 10, .descending = true },
+};
+const disk_columns: []const table.Column = &.{
+    .{ .title = "Disk", .key = 'd', .width = 10 },
+    .{ .title = "Mount", .key = 'm', .width = 10, .flex = true },
+    .{ .title = "Used", .key = 'u', .width = 9, .descending = true },
+    .{ .title = "Free", .key = 'n', .width = 10 },
+    .{ .title = "Total", .key = 't', .width = 10 },
+    .{ .title = "Used%", .width = 7, .descending = true },
+    .{ .title = "R/s", .width = 12, .descending = true },
+    .{ .title = "W/s", .width = 12, .descending = true },
+};
+const proc_columns: []const table.Column = &.{
+    .{ .title = "PID", .key = 'p', .width = 8 },
+    .{ .title = "Name", .key = 'n', .width = 11, .flex = true },
+    .{ .title = "CPU%", .key = 'c', .width = 9, .descending = true },
+    .{ .title = "Mem%", .key = 'm', .width = 9, .descending = true },
+    .{ .title = "R/s", .width = 11, .descending = true },
+    .{ .title = "W/s", .width = 11, .descending = true },
+    .{ .title = "T.Read", .width = 10, .descending = true },
+    .{ .title = "T.Write", .width = 10, .descending = true },
+    .{ .title = "User", .width = 10 },
+    .{ .title = "State", .width = 10 },
+};
+
+const Panel = enum { cpu, memory, accelerators, temperatures, disks, network, processes };
+const panels = std.enums.values(Panel);
+const Rect = struct {
+    x: u16 = 0,
+    y: u16 = 0,
+    w: u16 = 0,
+    h: u16 = 0,
+
+    fn contains(self: Rect, x: i16, y: i16) bool {
+        return x >= self.x and x < @as(i32, self.x) + self.w and y >= self.y and y < @as(i32, self.y) + self.h;
+    }
+};
+
+fn layout(w: u16, h: u16) [panels.len]Rect {
+    const top = @max(6, h * @as(u32, 3) / 10);
+    const bottom = @max(6, h * @as(u32, 3) / 10);
+    const middle: u16 = @intCast(h - top - bottom);
+    const left: u16 = @intCast(@as(u32, w) * 57 / 100);
+    const half = w / 2;
+    return .{
+        .{ .w = w, .h = @intCast(top) },
+        .{ .y = @intCast(top), .w = left / 2, .h = middle },
+        .{ .x = left / 2, .y = @intCast(top), .w = left - left / 2, .h = middle },
+        .{ .x = left, .y = @intCast(top), .w = w - left, .h = middle / 2 },
+        .{ .x = left, .y = @intCast(top + middle / 2), .w = w - left, .h = middle - middle / 2 },
+        .{ .y = h - @as(u16, @intCast(bottom)), .w = half, .h = @intCast(bottom) },
+        .{ .x = half, .y = h - @as(u16, @intCast(bottom)), .w = w - half, .h = @intCast(bottom) },
+    };
+}
 
 const Dashboard = struct {
-    stats: metrics.Metrics = .{},
-    cpu: History = .{},
-    gpu: History = .{},
-    ram: History = .{},
-    process_arena: std.heap.ArenaAllocator,
-    process_list: ?[]processes.Process = null,
-    order: processes.Order = .cpu,
-    offset: usize = 0,
+    sampler: *metrics.Sampler,
+    snapshot: ?*metrics.Snapshot = null,
+    history: chart.History = .{},
+    focus: Panel = .processes,
+    expanded: bool = false,
+    rects: [panels.len]Rect = @splat(.{}),
+    cpu_names: [metrics.max_cpus][8]u8 = undefined,
+    cpu_values: [metrics.max_cpus + 2][2]Value = undefined,
+    cpu_rows: [metrics.max_cpus + 2]table.Row = undefined,
+    cpus: Table = .{ .columns = cpu_columns },
+    temps: Table = .{ .columns = temp_columns, .sort = 0 },
+    disks: Table = .{ .columns = disk_columns, .sort = 0 },
+    procs: Table = .{ .columns = proc_columns, .sort = 2, .descending = true },
 
     fn widget(self: *Dashboard) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
+    }
+
+    fn activeTable(self: *Dashboard) ?*Table {
+        return switch (self.focus) {
+            .cpu => &self.cpus,
+            .temperatures => &self.temps,
+            .disks => &self.disks,
+            .processes => &self.procs,
+            else => null,
+        };
+    }
+
+    fn refresh(self: *Dashboard, snapshot: *metrics.Snapshot) void {
+        if (self.snapshot) |previous| previous.destroy();
+        self.snapshot = snapshot;
+        self.history.push(snapshot.sample);
+        self.cpu_values[0] = .{ .{ .text = "All" }, .{ .text = "" } };
+        self.cpu_values[1] = .{ .{ .text = "AVG" }, percentage(snapshot.sample.avg) };
+        for (0..snapshot.core_count) |i| {
+            const name = std.fmt.bufPrint(&self.cpu_names[i], "CPU{d}", .{i}) catch unreachable;
+            self.cpu_values[i + 2] = .{ .{ .text = name }, percentage(snapshot.sample.get(.{ .core = i })) };
+        }
+        const count = snapshot.core_count + 2;
+        for (self.cpu_rows[0..count], self.cpu_values[0..count]) |*row, *values| row.* = values;
+        self.cpus.setRows(self.cpu_rows[0..count]);
+        self.temps.setRows(snapshot.temps);
+        self.disks.setRows(snapshot.disks);
+        self.procs.setRows(snapshot.processes orelse &.{});
     }
 
     fn event(ptr: *anyopaque, ctx: *vxfw.EventContext, evt: vxfw.Event) !void {
         const self: *Dashboard = @ptrCast(@alignCast(ptr));
         switch (evt) {
             .init, .tick => {
-                self.stats.sample(ctx.now());
-                self.cpu.push(self.stats.cpu);
-                self.gpu.push(self.stats.gpu);
-                self.ram.push(if (self.stats.memory) |mem| mem.percent() else null);
-                _ = self.process_arena.reset(.retain_capacity);
-                self.process_list = processes.read(self.process_arena.allocator(), ctx.io) catch null;
-                if (self.process_list) |items| {
-                    processes.sort(items, self.order);
-                    self.offset = @min(self.offset, items.len -| 1);
+                if (self.sampler.take()) |snapshot| {
+                    self.refresh(snapshot);
+                    ctx.consumeAndRedraw();
                 }
-                try ctx.tick(1000, self.widget());
-                ctx.consumeAndRedraw();
+                try ctx.tick(100, self.widget());
             },
             .key_press => |key| {
-                if (key.matches('q', .{}) or key.matches('c', .{ .ctrl = true })) {
+                if (key.matchesAny(&.{ 'q', 'Q' }, .{}) or key.matches('c', .{ .ctrl = true })) {
                     ctx.quit = true;
-                } else if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) {
-                    if (self.process_list) |items| self.offset = @min(self.offset + 1, items.len -| 1);
+                } else if (key.matches(vaxis.Key.tab, .{}) or key.matches(vaxis.Key.tab, .{ .shift = true })) {
+                    self.focus = panels[(@backingInt(self.focus) + @as(usize, if (key.mods.shift) panels.len - 1 else 1)) % panels.len];
+                } else if (key.matches('e', .{})) {
+                    self.expanded = !self.expanded;
+                } else if (key.matches(vaxis.Key.escape, .{})) {
+                    self.expanded = false;
+                } else if (self.activeTable()) |t| {
+                    if (key.matchesAny(&.{ 'j', vaxis.Key.down }, .{})) t.move(1) else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) t.move(-1) else if (key.matches(vaxis.Key.page_down, .{})) t.move(@intCast(t.visible)) else if (key.matches(vaxis.Key.page_up, .{})) t.move(-@as(isize, @intCast(t.visible))) else if (!t.sortKey(key)) return;
+                } else return;
+                ctx.consumeAndRedraw();
+            },
+            .mouse => |mouse| {
+                if (mouse.type != .press) return;
+                for (self.rects, panels) |rect, panel| {
+                    if (!rect.contains(mouse.col, mouse.row)) continue;
+                    self.focus = panel;
+                    if (self.activeTable()) |t| switch (mouse.button) {
+                        .left => t.click(mouse.col, mouse.row),
+                        .wheel_up => t.move(-3),
+                        .wheel_down => t.move(3),
+                        else => {},
+                    };
                     ctx.consumeAndRedraw();
-                } else if (key.matchesAny(&.{ 'k', vaxis.Key.up }, .{})) {
-                    self.offset -|= 1;
-                    ctx.consumeAndRedraw();
-                } else {
-                    const order: processes.Order = if (key.matches('c', .{})) .cpu else if (key.matches('m', .{})) .ram else if (key.matches('p', .{})) .pid else return;
-                    self.order = order;
-                    self.offset = 0;
-                    if (self.process_list) |items| processes.sort(items, order);
-                    ctx.consumeAndRedraw();
+                    break;
                 }
             },
             else => {},
@@ -82,94 +196,154 @@ const Dashboard = struct {
         const surface = try vxfw.Surface.init(ctx.arena, self.widget(), ctx.max.size());
         var screen: vaxis.Screen = undefined;
         const win = surface.window(ctx, &screen);
-        if (win.height == 0) return surface;
-        line(win, 0, 0, " ZTOP  /  SYSTEM MONITOR", accent);
-        if (win.height > 1) line(win, 0, win.height - 1, " q Quit   j/k Scroll   c CPU   m RAM   p PID", muted);
-        if (win.height > 3) try metricLine(win, ctx.arena, 2, "CPU", self.stats.cpu, null, &self.cpu);
-        if (win.height > 4) try metricLine(win, ctx.arena, 3, "RAM", null, self.stats.memory, &self.ram);
-        if (win.height > 5) try metricLine(win, ctx.arena, 4, "GPU", self.stats.gpu, null, &self.gpu);
-        if (win.height > 6) try metricLine(win, ctx.arena, 5, "Disk", null, self.stats.disk, null);
-        if (win.height > 7) {
-            line(win, 1, 6, "Net", accent);
-            const net = if (self.stats.net) |rate| try std.fmt.allocPrint(ctx.arena, "RX {Bi:.1}/s   TX {Bi:.1}/s", .{ rate[0], rate[1] }) else "--";
-            line(win, 8, 6, net, .{});
-        }
-        const process_start = 10;
-        if (win.height <= process_start + 1) return surface;
-
-        const items = self.process_list orelse {
-            line(win, 1, process_start - 2, "Processes unavailable", muted);
+        self.rects = @splat(.{});
+        const snapshot = self.snapshot orelse {
+            table.text(win, 0, 0, win.width, "ztop: collecting system metrics…", .{});
             return surface;
         };
-        const visible = @min(win.height - process_start - 1, items.len - self.offset);
-        const title = try std.fmt.allocPrint(ctx.arena, "PROCESSES  /  {s}  /  {d}–{d} of {d}", .{
-            switch (self.order) {
-                .cpu => "CPU",
-                .ram => "RAM",
-                .pid => "PID",
-            },
-            self.offset + 1,
-            self.offset + visible,
-            items.len,
-        });
-        line(win, 1, process_start - 2, title, accent);
-        line(win, 1, process_start - 1, "     PID    CPU%     RAM MiB   COMMAND", muted);
-        for (items[self.offset..][0..visible], process_start..) |item, row| {
-            const record = try std.fmt.allocPrint(ctx.arena, "{d:>8} {d:>7.1} {d:>11.1}   {s}", .{
-                item.pid, item.cpu, @as(f64, @floatFromInt(item.rss)) / 1024, item.name,
-            });
-            line(win, 1, @intCast(row), record, .{});
+        if (self.expanded and win.width >= 24 and win.height >= 5) {
+            self.rects[@backingInt(self.focus)] = .{ .w = win.width, .h = win.height };
+            try self.drawPanel(win, ctx.arena, snapshot, self.focus);
+        } else if (win.width >= 64 and win.height >= 20) {
+            self.rects = layout(win.width, win.height);
+            for (panels) |panel| try self.drawPanel(win, ctx.arena, snapshot, panel);
+        } else {
+            const cpu = try label(ctx.arena, "CPU", snapshot.sample.avg);
+            const ram = try label(ctx.arena, "RAM", snapshot.sample.ram);
+            const gpu = try label(ctx.arena, "GPU", snapshot.sample.gpu);
+            table.text(win, 0, 0, win.width, try std.fmt.allocPrint(ctx.arena, "{s}  {s}", .{ cpu, ram }), .{});
+            table.text(win, 0, 1, win.width, gpu, .{});
+            table.text(win, 0, 2, win.width, "Enlarge for graphs (64×20)", dim);
+            if (win.height >= 7) {
+                self.focus = .processes;
+                self.rects[@backingInt(Panel.processes)] = .{ .y = 3, .w = win.width, .h = win.height - 3 };
+                try self.drawPanel(win, ctx.arena, snapshot, .processes);
+            }
         }
         return surface;
     }
+
+    fn drawPanel(self: *Dashboard, root: vaxis.Window, arena: std.mem.Allocator, snapshot: *const metrics.Snapshot, panel: Panel) !void {
+        const rect = self.rects[@backingInt(panel)];
+        if (rect.w < 3 or rect.h < 3) return;
+        const outer = root.child(.{ .x_off = rect.x, .y_off = rect.y, .width = rect.w, .height = rect.h });
+        const focused = self.focus == panel;
+        const color = if (focused) blue else gray;
+        const win = outer.child(.{ .border = .{ .where = .all, .glyphs = .single_square, .style = .{ .fg = color } } });
+        const title = switch (panel) {
+            .cpu => if (snapshot.load) |load| try std.fmt.allocPrint(arena, "CPU ─ {d:.2} {d:.2} {d:.2}", .{ load[0], load[1], load[2] }) else "CPU",
+            .memory => "Memory",
+            .accelerators => "GPU / Neural Engine",
+            .temperatures => "Temperatures",
+            .disks => "Disks",
+            .network => "Network",
+            .processes => "Processes",
+        };
+        borderLabel(outer, 1, title, color);
+        if (self.expanded and outer.width > 44) borderLabel(outer, outer.width - 19, "Esc to go back", color);
+        switch (panel) {
+            .cpu => try self.drawCpu(win, arena, snapshot, focused),
+            .memory => {
+                const ram = if (snapshot.ram.total > 0 and win.width >= 27)
+                    try std.fmt.allocPrint(arena, "RAM: {d:.0}%  {Bi:.1}/{Bi:.1}", .{ snapshot.sample.ram orelse 0, snapshot.ram.used, snapshot.ram.total })
+                else
+                    try label(arena, "RAM", snapshot.sample.ram);
+                const swap = try label(arena, "Swap", snapshot.sample.swap);
+                const series = [_]chart.Series{ .{ .source = .ram, .color = cyan }, .{ .source = .swap, .color = yellow } };
+                const legends: []const []const u8 = if (snapshot.swap.total > 0 and win.height >= 6) &.{ ram, swap } else &.{ram};
+                try self.drawGraph(win, arena, &series, 100, "100%", legends);
+            },
+            .accelerators => {
+                const gpu = try label(arena, "GPU", snapshot.sample.gpu);
+                const ane = try label(arena, "ANE BW", snapshot.sample.ane);
+                const series = [_]chart.Series{ .{ .source = .gpu, .color = green }, .{ .source = .ane, .color = magenta } };
+                const legends: []const []const u8 = if (win.height >= 5) &.{ gpu, ane } else &.{try std.fmt.allocPrint(arena, "{s}  {s}", .{ gpu, ane })};
+                try self.drawGraph(win, arena, &series, 100, "100%", legends);
+            },
+            .network => {
+                const series = [_]chart.Series{ .{ .source = .rx, .color = cyan }, .{ .source = .tx, .color = magenta } };
+                const upper = self.history.peak(&series);
+                const rx = try netLabel(arena, "RX", snapshot.sample.rx, snapshot.net_total[0]);
+                const tx = try netLabel(arena, "TX", snapshot.sample.tx, snapshot.net_total[1]);
+                const max = try bitRate(arena, upper);
+                const legend: []const []const u8 = if (win.height >= 4) &.{ rx, tx } else &.{};
+                try self.drawGraph(win, arena, &series, upper, max, legend);
+            },
+            .temperatures => if (snapshot.temps.len == 0) table.text(win, 0, 0, win.width, "No temperature sensors", dim) else try self.temps.draw(win, arena, focused, &.{}),
+            .disks => if (snapshot.disks.len == 0) table.text(win, 0, 0, win.width, "No local disks", dim) else try self.disks.draw(win, arena, focused, &.{}),
+            .processes => if (snapshot.processes == null) table.text(win, 0, 0, win.width, "Process list unavailable", dim) else try self.procs.draw(win, arena, focused, &.{}),
+        }
+    }
+
+    fn drawCpu(self: *Dashboard, win: vaxis.Window, arena: std.mem.Allocator, snapshot: *const metrics.Snapshot, focused: bool) !void {
+        const width = @min(win.width / 3, @max(14, win.width * @as(u32, 15) / 100));
+        const legend_width: u16 = @intCast(width);
+        const graph_width = win.width -| legend_width -| 1;
+        const plot = win.child(.{ .width = graph_width });
+        const legend = win.child(.{ .x_off = graph_width, .width = legend_width + 1, .border = .{ .where = .left, .style = dim } });
+        var series: [metrics.max_cpus + 1]chart.Series = undefined;
+        var colors: [metrics.max_cpus + 2]Color = undefined;
+        colors[0] = gray;
+        colors[1] = cyan;
+        for (0..snapshot.core_count) |i| {
+            colors[i + 2] = core_colors[i % core_colors.len];
+            series[i] = .{ .source = .{ .core = i }, .color = colors[i + 2] };
+        }
+        series[snapshot.core_count] = .{ .source = .avg, .color = cyan };
+        const n = snapshot.core_count;
+        const shown = if (self.cpus.selected == 0) series[0 .. n + 1] else if (self.cpus.selected == 1) series[n .. n + 1] else series[self.cpus.selected - 2 ..][0..1];
+        try chart.draw(plot, arena, &self.history, shown, 100, "100%");
+        try self.cpus.draw(legend, arena, focused or self.cpus.selected != 0, colors[0 .. n + 2]);
+    }
+
+    fn drawGraph(self: *const Dashboard, win: vaxis.Window, arena: std.mem.Allocator, series: []const chart.Series, max: f64, top: []const u8, legends: []const []const u8) !void {
+        const legend_rows: u16 = @intCast(legends.len);
+        const plot = win.child(.{ .y_off = legend_rows, .height = win.height -| legend_rows });
+        try chart.draw(plot, arena, &self.history, series, max, top);
+        for (legends, series[0..legends.len], 0..) |text, s, i| table.text(win, 0, @intCast(i), win.width, text, .{ .fg = s.color });
+    }
 };
 
-fn line(win: vaxis.Window, col: u16, row: u16, text: []const u8, style: vaxis.Cell.Style) void {
-    if (col >= win.width) return;
-    _ = win.printSegment(.{ .text = text, .style = style }, .{ .col_offset = col, .row_offset = row, .wrap = .none });
+fn borderLabel(win: vaxis.Window, x: u16, title: []const u8, color: Color) void {
+    const text_width = @min(win.gwidth(title), win.width -| x -| 3);
+    if (text_width == 0) return;
+    win.writeCell(x, 0, .{ .char = .{ .grapheme = " ", .width = 1 } });
+    table.text(win, x + 1, 0, text_width, title, .{ .fg = color, .bold = true });
+    win.writeCell(x + text_width + 1, 0, .{ .char = .{ .grapheme = " ", .width = 1 } });
 }
 
-fn metricLine(win: vaxis.Window, arena: std.mem.Allocator, row: u16, label: []const u8, load: ?u8, cap: ?metrics.Capacity, history: ?*const History) !void {
-    line(win, 1, row, label, accent);
-    const value = if (cap) |c| try std.fmt.allocPrint(arena, "{d}%   {Bi:.1} / {Bi:.1}", .{ c.percent(), c.used, c.total }) else if (load) |p| try std.fmt.allocPrint(arena, "{d}%", .{p}) else "--";
-    line(win, 8, row, value, .{});
-    if (history) |h| if (win.width > 40) {
-        try h.draw(win, arena, 40, row);
+fn percentage(value: ?f64) Value {
+    return if (value) |p| .{ .percent = p } else .none;
+}
+
+fn label(arena: std.mem.Allocator, name: []const u8, value: ?f64) ![]const u8 {
+    return if (value) |p| std.fmt.allocPrint(arena, "{s}: {d:.0}%", .{ name, p }) else std.fmt.allocPrint(arena, "{s}: N/A", .{name});
+}
+
+fn bitRate(arena: std.mem.Allocator, bits: f64) ![]const u8 {
+    if (bits >= 1e9) return std.fmt.allocPrint(arena, "{d:.1}Gb/s", .{bits / 1e9});
+    if (bits >= 1e6) return std.fmt.allocPrint(arena, "{d:.1}Mb/s", .{bits / 1e6});
+    if (bits >= 1e3) return std.fmt.allocPrint(arena, "{d:.1}Kb/s", .{bits / 1e3});
+    return std.fmt.allocPrint(arena, "{d:.0}b/s", .{bits});
+}
+
+fn netLabel(arena: std.mem.Allocator, name: []const u8, rate: ?f64, total: u64) ![]const u8 {
+    const speed = if (rate) |bits| try bitRate(arena, bits) else "N/A";
+    return std.fmt.allocPrint(arena, "{s}: {s}   All: {B:.1}", .{ name, speed, total });
+}
+
+test "every dashboard cell belongs to one panel at minimum size" {
+    const rects = layout(64, 20);
+    for (0..20) |y| for (0..64) |x| {
+        var count: usize = 0;
+        for (rects) |r| count += @intFromBool(r.contains(@intCast(x), @intCast(y)));
+        try std.testing.expectEqual(1, count);
     };
 }
 
-const History = struct {
-    values: [60]?u8 = @splat(null),
-    next: usize = 0,
-
-    fn push(self: *History, value: ?u8) void {
-        self.values[self.next] = value;
-        self.next = (self.next + 1) % self.values.len;
-    }
-
-    fn draw(self: *const History, win: vaxis.Window, arena: std.mem.Allocator, col: u16, row: u16) !void {
-        const blocks = [_][]const u8{ "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
-        const count = @min(win.width - col, self.values.len);
-        const buf = try arena.alloc(u8, @as(usize, count) * 3);
-        var len: usize = 0;
-        for (self.values.len - count..self.values.len) |i| {
-            const glyph = if (self.values[(self.next + i) % self.values.len]) |p| blocks[@as(usize, p) * 7 / 100] else " ";
-            @memcpy(buf[len..][0..glyph.len], glyph);
-            len += glyph.len;
-        }
-        line(win, col, row, buf[0..len], accent);
-    }
-};
-
 test {
+    _ = chart;
     _ = metrics;
-    _ = processes;
-}
-
-test "history wraps at one minute" {
-    var history: History = .{};
-    for (0..61) |i| history.push(@intCast(i));
-    try std.testing.expectEqual(@as(usize, 1), history.next);
-    try std.testing.expectEqual(@as(?u8, 60), history.values[0]);
-    try std.testing.expectEqual(@as(?u8, 1), history.values[history.next]);
+    _ = table;
+    _ = @import("processes.zig");
 }

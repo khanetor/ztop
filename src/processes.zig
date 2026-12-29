@@ -1,79 +1,90 @@
 const std = @import("std");
 
-pub const Order = enum { cpu, ram, pid };
-
 pub const Process = struct {
     pid: u32,
-    cpu: f32,
+    cpu: f64,
     rss: u64,
+    state: []const u8,
+    user: []const u8,
     name: []const u8,
-
-    fn lessThan(order: Order, a: Process, b: Process) bool {
-        return switch (order) {
-            .cpu => if (a.cpu == b.cpu) a.pid < b.pid else a.cpu > b.cpu,
-            .ram => if (a.rss == b.rss) a.pid < b.pid else a.rss > b.rss,
-            .pid => a.pid < b.pid,
-        };
-    }
 };
-
-pub fn sort(items: []Process, order: Order) void {
-    std.mem.sortUnstable(Process, items, order, Process.lessThan);
-}
 
 pub fn read(arena: std.mem.Allocator, io: std.Io) ![]Process {
     var env: std.process.Environ.Map = .init(arena);
-    try env.put("LC_ALL", "C");
+    try env.put("LC_CTYPE", "en_US.UTF-8");
     const result = try std.process.run(arena, io, .{
-        .argv = &.{ "/bin/ps", "-A", "-c", "-o", "pid=", "-o", "pcpu=", "-o", "rss=", "-o", "comm=" },
+        .argv = &.{ "/bin/ps", "-A", "-c", "-o", "pid=", "-o", "pcpu=", "-o", "rss=", "-o", "state=", "-o", "user=", "-o", "comm=" },
         .environ_map = &env,
         .stdout_limit = .limited(2 * 1024 * 1024),
         .stderr_limit = .limited(4096),
-        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(250) } },
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } },
     });
     if (result.term != .exited or result.term.exited != 0) return error.ProcessListUnavailable;
     var items: std.ArrayList(Process) = .empty;
     var lines = std.mem.tokenizeScalar(u8, result.stdout, '\n');
     while (lines.next()) |row| {
-        if (parse(@constCast(row))) |item| try items.append(arena, item);
+        if (try parse(arena, row)) |item| try items.append(arena, item);
     }
     if (items.items.len == 0) return error.ProcessListUnavailable;
     return items.items;
 }
 
-fn parse(row: []u8) ?Process {
+fn parse(arena: std.mem.Allocator, row: []const u8) !?Process {
     var fields = std.mem.tokenizeAny(u8, row, " \t");
     const pid = std.fmt.parseInt(u32, fields.next() orelse return null, 10) catch return null;
-    const cpu = std.fmt.parseFloat(f32, fields.next() orelse return null) catch return null;
+    const cpu = std.fmt.parseFloat(f64, fields.next() orelse return null) catch return null;
     const rss = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
+    const state = fields.next() orelse return null;
+    const user = fields.next() orelse return null;
     if (!std.math.isFinite(cpu) or cpu < 0) return null;
-    const name = row[row.len - fields.rest().len ..];
-    for (name) |*c| if (!std.ascii.isPrint(c.*)) {
-        c.* = '?';
+    return .{
+        .pid = pid,
+        .cpu = cpu,
+        .rss = rss *| 1024,
+        .state = switch (state[0]) {
+            'R' => "Running",
+            'S' => "Sleeping",
+            'I' => "Idle",
+            'T' => "Stopped",
+            'U' => "Waiting",
+            'Z' => "Zombie",
+            else => "Unknown",
+        },
+        .user = try clean(arena, user),
+        .name = try clean(arena, std.mem.trimEnd(u8, fields.rest(), " ")),
     };
-    return .{ .pid = pid, .cpu = cpu, .rss = rss, .name = name };
 }
 
-test "parse ps rows, preserve spaces, and neutralize control bytes" {
-    var row = " 42  12.3  2048  Hello World\x1b".*;
-    const item = parse(&row).?;
-    try std.testing.expectEqual(@as(u32, 42), item.pid);
-    try std.testing.expectEqual(@as(f32, 12.3), item.cpu);
-    try std.testing.expectEqual(@as(u64, 2048), item.rss);
+/// Copies a name from outside the program with everything a terminal could act on replaced.
+pub fn clean(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const copy = try arena.dupe(u8, name);
+    const valid = std.unicode.utf8ValidateSlice(copy);
+    for (copy, 0..) |*c, i| {
+        const c1_control = c.* == 0xc2 and i + 1 < copy.len and copy[i + 1] < 0xa0;
+        if (c1_control) copy[i + 1] = '?';
+        if (c1_control or std.ascii.isControl(c.*) or (!valid and c.* >= 0x80)) c.* = '?';
+    }
+    return copy;
+}
+
+test "parse ps rows, preserve spaces, and reject malformed numbers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const item = (try parse(arena.allocator(), " 42  12.3  2048 Ss   kha      Hello World\x1b")).?;
+    try std.testing.expectEqual(42, item.pid);
+    try std.testing.expectEqual(12.3, item.cpu);
+    try std.testing.expectEqual(2048 * 1024, item.rss);
+    try std.testing.expectEqualStrings("Sleeping", item.state);
+    try std.testing.expectEqualStrings("kha", item.user);
     try std.testing.expectEqualStrings("Hello World?", item.name);
-    var bad = "1 nan 0 bogus".*;
-    try std.testing.expect(parse(&bad) == null);
+    try std.testing.expectEqual(null, try parse(arena.allocator(), "1 nan 0 S root bogus"));
+    try std.testing.expectEqual(null, try parse(arena.allocator(), "1 0.0"));
 }
 
-test "process sorts use PID to break ties" {
-    var items = [_]Process{
-        .{ .pid = 3, .cpu = 3, .rss = 5, .name = "first" },
-        .{ .pid = 2, .cpu = 3, .rss = 0, .name = "second" },
-        .{ .pid = 1, .cpu = 0, .rss = 5, .name = "third" },
-    };
-    sort(&items, .cpu);
-    try std.testing.expectEqual(@as(u32, 2), items[0].pid);
-    sort(&items, .ram);
-    try std.testing.expectEqual(@as(u32, 1), items[0].pid);
-    try std.testing.expectEqual(@as(u32, 3), items[1].pid);
+test "names keep valid UTF-8 but lose terminal controls" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("Café", try clean(arena.allocator(), "Café"));
+    try std.testing.expectEqualStrings("a??b?", try clean(arena.allocator(), "a\u{9b}b\x1b"));
+    try std.testing.expectEqualStrings("a?b", try clean(arena.allocator(), "a\xffb"));
 }
