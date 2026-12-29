@@ -38,7 +38,18 @@ pub fn build(b: *std.Build) void {
         },
         .linux => {},
         .windows => {
-            app.addCSourceFile(.{ .file = b.path("src/windows.c") });
+            _ = importC(b, app, &.{
+                "winsock2.h",
+                "ws2ipdef.h",
+                "windows.h",
+                "iphlpapi.h",
+                "netioapi.h",
+                "powrprof.h",
+                "psapi.h",
+                "tlhelp32.h",
+                "winioctl.h",
+                "winternl.h",
+            });
             for ([_][]const u8{ "advapi32", "iphlpapi", "ntdll", "powrprof" }) |library| app.linkSystemLibrary(library, .{});
         },
         else => @panic("ztop supports macOS, Linux and Windows"),

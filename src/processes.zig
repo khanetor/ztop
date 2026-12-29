@@ -174,18 +174,27 @@ test "CPU time accepts hours and days" {
     try std.testing.expectEqual((2 * 24 + 1) * 3600 * std.time.ns_per_s, parseCpuTime("2-01:00:00"));
 }
 
-test "signals only reach the process they were meant for" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const argv: []const []const u8 = &.{ "sleep", "60" };
-    var child = try std.process.spawn(std.testing.io, .{ .argv = argv });
-    defer child.kill(std.testing.io);
-    const pid: u32 = @intCast(child.id.?);
-    const start = (try system.start(std.testing.io, pid)).?;
-    try std.testing.expectError(error.ProcessNotFound, send(std.testing.io, pid, start + 1, signals[0]));
-    try send(std.testing.io, pid, start, signals[0]);
-    const term = try child.wait(std.testing.io);
-    try std.testing.expect(term == .signal and term.signal == .TERM);
+test "stopping only reaches the process it was meant for" {
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const windows = builtin.os.tag == .windows;
+    var child = try std.process.spawn(io, .{
+        .argv = if (windows) &.{ "ping", "-n", "60", "127.0.0.1" } else &.{ "sleep", "60" },
+        .stdout = .ignore,
+    });
+    defer child.kill(io);
+    const pid: u32 = if (windows) GetProcessId(child.id.?) else @intCast(child.id.?);
+    const start = for (try read(arena.allocator(), io)) |process| {
+        if (process.pid == pid) break process.start;
+    } else return error.ProcessNotFound;
+    try std.testing.expectError(error.ProcessNotFound, send(io, pid, start + 1, signals[0]));
+    try send(io, pid, start, signals[0]);
+    const term = try child.wait(io);
+    if (windows) try std.testing.expectEqual(1, term.exited) else try std.testing.expectEqual(.TERM, term.signal);
 }
+
+extern "kernel32" fn GetProcessId(process: *anyopaque) callconv(.winapi) u32;
 
 test "names keep valid UTF-8 but lose terminal controls" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

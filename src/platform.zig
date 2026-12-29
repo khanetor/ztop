@@ -7,7 +7,8 @@ const builtin = @import("builtin");
 pub const system = switch (builtin.os.tag) {
     .linux => @import("linux.zig"),
     .macos => @import("darwin.zig"),
-    else => @import("c_platform.zig"),
+    .windows => @import("windows.zig"),
+    else => @compileError("ztop supports macOS, Linux and Windows"),
 };
 
 pub const has_neural_engine = builtin.os.tag == .macos;
