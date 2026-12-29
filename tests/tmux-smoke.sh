@@ -38,11 +38,38 @@ session resize-window -t smoke -x 120 -y 34
 screen_has '┌ Memory'
 session send-keys -t smoke C-c
 for _ in $(seq 1 20); do
-    if ! session has-session -t smoke 2>/dev/null; then
-        printf 'Dashboard smoke test passed.\n'
-        exit 0
-    fi
+    session has-session -t smoke 2>/dev/null || break
     sleep .15
 done
-printf 'Dashboard did not exit on Ctrl-C.\n' >&2
-exit 1
+if session has-session -t smoke 2>/dev/null; then
+    printf 'Dashboard did not exit on Ctrl-C.\n' >&2
+    exit 1
+fi
+
+# The Memory panel is unfocused, so its border has the theme's text color: ANSI 37 when dark, 30 when light.
+border_is() {
+    for _ in $(seq 1 40); do
+        if session capture-pane -pet "$1" | grep -Fq "$(printf '\033[%sm┌' "$2")"; then return; fi
+        sleep .15
+    done
+    printf 'Wrong theme in %s: expected border color %s\n' "$1" "$2" >&2
+    exit 1
+}
+start() {
+    name=$1 background=$2
+    shift 2
+    session -f /dev/null new-session -d -x 120 -y 34 -s "$name" 'exec sleep 60'
+    session set-option -t "$name" window-style "bg=$background"
+    session respawn-pane -k -t "$name" "exec env -u COLORTERM ./zig-out/bin/ztop $*"
+}
+start auto-light '#ffffff'
+border_is auto-light 30
+session set-option -t auto-light window-style 'bg=#1d2021'
+border_is auto-light 37
+start auto-dark '#1d2021'
+border_is auto-dark 37
+start forced-light '#1d2021' --theme light
+border_is forced-light 30
+start forced-dark '#ffffff' --theme=dark
+border_is forced-dark 37
+printf 'Dashboard smoke test passed.\n'

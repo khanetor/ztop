@@ -4,6 +4,7 @@ const vxfw = vaxis.vxfw;
 const metrics = @import("metrics.zig");
 const chart = @import("chart.zig");
 const table = @import("table.zig");
+const Theme = @import("theme.zig");
 const Color = vaxis.Cell.Color;
 const Table = table.Table;
 const Value = table.Value;
@@ -12,12 +13,14 @@ pub const std_options: std.Options = .{ .log_level = .warn };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len > 1) {
-        if (args.len != 2 or (!std.mem.eql(u8, args[1], "--help") and !std.mem.eql(u8, args[1], "-h")))
-            return error.InvalidArgument;
-        try std.Io.File.stdout().writeStreamingAll(init.io, "Usage: ztop\nTab: select panel   e/Esc: expand/restore   q: quit\n");
-        return;
-    }
+    const mode = switch (parseArgs(args[@min(1, args.len)..])) {
+        .run => |mode| mode,
+        .help => return std.Io.File.stdout().writeStreamingAll(init.io, usage),
+        .invalid => {
+            try std.Io.File.stderr().writeStreamingAll(init.io, usage);
+            std.process.exit(2);
+        },
+    };
     var sampler = metrics.Sampler.init(init.gpa, init.io);
     defer sampler.deinit();
     var collect = try init.io.concurrent(metrics.Sampler.run, .{&sampler});
@@ -26,19 +29,35 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var app = try vxfw.App.init(init.io, init.gpa, init.environ_map, &buffer);
     defer app.deinit();
-    var dashboard: Dashboard = .{ .sampler = &sampler };
+    var dashboard: Dashboard = .{ .sampler = &sampler, .mode = mode };
     defer if (dashboard.snapshot) |snapshot| snapshot.destroy();
     try app.run(dashboard.widget(), .{ .framerate = 30 });
 }
 
-const blue = table.blue;
-const gray = table.gray;
-const cyan: Color = .{ .index = 14 };
-const green: Color = .{ .index = 10 };
-const yellow: Color = .{ .index = 11 };
-const magenta: Color = .{ .index = 13 };
+const usage =
+    \\Usage: ztop [--theme auto|dark|light]
+    \\
+    \\  --theme  Colors for a dark or light terminal. The default, auto, follows the terminal's background.
+    \\
+    \\Tab: select panel   e/Esc: expand/restore   q: quit
+    \\
+;
+
+const Args = union(enum) { run: Theme.Mode, help, invalid };
+
+fn parseArgs(args: []const []const u8) Args {
+    if (args.len == 0) return .{ .run = .auto };
+    if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) return .help;
+    const name = if (args.len == 2 and std.mem.eql(u8, args[0], "--theme"))
+        args[1]
+    else if (args.len == 1 and std.mem.startsWith(u8, args[0], "--theme="))
+        args[0]["--theme=".len..]
+    else
+        return .invalid;
+    return .{ .run = std.meta.stringToEnum(Theme.Mode, name) orelse return .invalid };
+}
+
 const dim: vaxis.Cell.Style = .{ .dim = true };
-const core_colors = [_]Color{ .{ .index = 1 }, green, yellow, blue, magenta, cyan, .{ .index = 9 }, .{ .index = 2 } };
 
 const cpu_columns: []const table.Column = &.{
     .{ .title = "CPU", .width = 4, .flex = true },
@@ -103,6 +122,8 @@ fn layout(w: u16, h: u16) [panels.len]Rect {
 
 const Dashboard = struct {
     sampler: *metrics.Sampler,
+    mode: Theme.Mode = .auto,
+    dark_background: bool = true,
     snapshot: ?*metrics.Snapshot = null,
     history: chart.History = .{},
     focus: Panel = .processes,
@@ -118,6 +139,11 @@ const Dashboard = struct {
 
     fn widget(self: *Dashboard) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
+    }
+
+    fn theme(self: *const Dashboard) *const Theme {
+        const dark = if (self.mode == .auto) self.dark_background else self.mode == .dark;
+        return if (dark) &Theme.dark else &Theme.light;
     }
 
     fn activeTable(self: *Dashboard) ?*Table {
@@ -151,7 +177,21 @@ const Dashboard = struct {
     fn event(ptr: *anyopaque, ctx: *vxfw.EventContext, evt: vxfw.Event) !void {
         const self: *Dashboard = @ptrCast(@alignCast(ptr));
         switch (evt) {
-            .init, .tick => {
+            .init => {
+                // libvaxis only asks for the background on truecolor terminals.
+                try ctx.queryColor(.bg);
+                try ctx.tick(0, self.widget());
+            },
+            .color_scheme => |scheme| {
+                self.dark_background = scheme == .dark;
+                try ctx.queryColor(.bg);
+                ctx.consumeAndRedraw();
+            },
+            .color_report => |report| if (report.kind == .bg) {
+                self.dark_background = Theme.isDark(report.value);
+                ctx.consumeAndRedraw();
+            },
+            .tick => {
                 if (self.sampler.take()) |snapshot| {
                     self.refresh(snapshot);
                     ctx.consumeAndRedraw();
@@ -228,7 +268,8 @@ const Dashboard = struct {
         if (rect.w < 3 or rect.h < 3) return;
         const outer = root.child(.{ .x_off = rect.x, .y_off = rect.y, .width = rect.w, .height = rect.h });
         const focused = self.focus == panel;
-        const color = if (focused) blue else gray;
+        const palette = self.theme();
+        const color = if (focused) palette.highlight else palette.text;
         const win = outer.child(.{ .border = .{ .where = .all, .glyphs = .single_square, .style = .{ .fg = color } } });
         const title = switch (panel) {
             .cpu => if (snapshot.load) |load| try std.fmt.allocPrint(arena, "CPU ─ {d:.2} {d:.2} {d:.2}", .{ load[0], load[1], load[2] }) else "CPU",
@@ -249,19 +290,19 @@ const Dashboard = struct {
                 else
                     try label(arena, "RAM", snapshot.sample.ram);
                 const swap = try label(arena, "Swap", snapshot.sample.swap);
-                const series = [_]chart.Series{ .{ .source = .ram, .color = cyan }, .{ .source = .swap, .color = yellow } };
+                const series = [_]chart.Series{ .{ .source = .ram, .color = palette.ram }, .{ .source = .swap, .color = palette.swap } };
                 const legends: []const []const u8 = if (snapshot.swap.total > 0 and win.height >= 6) &.{ ram, swap } else &.{ram};
                 try self.drawGraph(win, arena, &series, 100, "100%", legends);
             },
             .accelerators => {
                 const gpu = try label(arena, "GPU", snapshot.sample.gpu);
                 const ane = try label(arena, "ANE BW", snapshot.sample.ane);
-                const series = [_]chart.Series{ .{ .source = .gpu, .color = green }, .{ .source = .ane, .color = magenta } };
+                const series = [_]chart.Series{ .{ .source = .gpu, .color = palette.gpu }, .{ .source = .ane, .color = palette.ane } };
                 const legends: []const []const u8 = if (win.height >= 5) &.{ gpu, ane } else &.{try std.fmt.allocPrint(arena, "{s}  {s}", .{ gpu, ane })};
                 try self.drawGraph(win, arena, &series, 100, "100%", legends);
             },
             .network => {
-                const series = [_]chart.Series{ .{ .source = .rx, .color = cyan }, .{ .source = .tx, .color = magenta } };
+                const series = [_]chart.Series{ .{ .source = .rx, .color = palette.rx }, .{ .source = .tx, .color = palette.tx } };
                 const upper = self.history.peak(&series);
                 const rx = try netLabel(arena, "RX", snapshot.sample.rx, snapshot.net_total[0]);
                 const tx = try netLabel(arena, "TX", snapshot.sample.tx, snapshot.net_total[1]);
@@ -269,9 +310,9 @@ const Dashboard = struct {
                 const legend: []const []const u8 = if (win.height >= 4) &.{ rx, tx } else &.{};
                 try self.drawGraph(win, arena, &series, upper, max, legend);
             },
-            .temperatures => if (snapshot.temps.len == 0) table.text(win, 0, 0, win.width, "No temperature sensors", dim) else try self.temps.draw(win, arena, focused, &.{}),
-            .disks => if (snapshot.disks.len == 0) table.text(win, 0, 0, win.width, "No local disks", dim) else try self.disks.draw(win, arena, focused, &.{}),
-            .processes => if (snapshot.processes == null) table.text(win, 0, 0, win.width, "Process list unavailable", dim) else try self.procs.draw(win, arena, focused, &.{}),
+            .temperatures => if (snapshot.temps.len == 0) table.text(win, 0, 0, win.width, "No temperature sensors", dim) else try self.temps.draw(win, arena, palette, focused, &.{}),
+            .disks => if (snapshot.disks.len == 0) table.text(win, 0, 0, win.width, "No local disks", dim) else try self.disks.draw(win, arena, palette, focused, &.{}),
+            .processes => if (snapshot.processes == null) table.text(win, 0, 0, win.width, "Process list unavailable", dim) else try self.procs.draw(win, arena, palette, focused, &.{}),
         }
     }
 
@@ -283,17 +324,18 @@ const Dashboard = struct {
         const legend = win.child(.{ .x_off = graph_width, .width = legend_width + 1, .border = .{ .where = .left, .style = dim } });
         var series: [metrics.max_cpus + 1]chart.Series = undefined;
         var colors: [metrics.max_cpus + 2]Color = undefined;
-        colors[0] = gray;
-        colors[1] = cyan;
+        const palette = self.theme();
+        colors[0] = palette.all;
+        colors[1] = palette.avg;
         for (0..snapshot.core_count) |i| {
-            colors[i + 2] = core_colors[i % core_colors.len];
+            colors[i + 2] = palette.cores[i % palette.cores.len];
             series[i] = .{ .source = .{ .core = i }, .color = colors[i + 2] };
         }
-        series[snapshot.core_count] = .{ .source = .avg, .color = cyan };
+        series[snapshot.core_count] = .{ .source = .avg, .color = palette.avg };
         const n = snapshot.core_count;
         const shown = if (self.cpus.selected == 0) series[0 .. n + 1] else if (self.cpus.selected == 1) series[n .. n + 1] else series[self.cpus.selected - 2 ..][0..1];
         try chart.draw(plot, arena, &self.history, shown, 100, "100%");
-        try self.cpus.draw(legend, arena, focused or self.cpus.selected != 0, colors[0 .. n + 2]);
+        try self.cpus.draw(legend, arena, palette, focused or self.cpus.selected != 0, colors[0 .. n + 2]);
     }
 
     fn drawGraph(self: *const Dashboard, win: vaxis.Window, arena: std.mem.Allocator, series: []const chart.Series, max: f64, top: []const u8, legends: []const []const u8) !void {
@@ -341,7 +383,26 @@ test "every dashboard cell belongs to one panel at minimum size" {
     };
 }
 
+test "theme arguments" {
+    try std.testing.expectEqual(Args{ .run = .auto }, parseArgs(&.{}));
+    try std.testing.expectEqual(Args{ .run = .light }, parseArgs(&.{ "--theme", "light" }));
+    try std.testing.expectEqual(Args{ .run = .dark }, parseArgs(&.{"--theme=dark"}));
+    try std.testing.expectEqual(Args.help, parseArgs(&.{"-h"}));
+    try std.testing.expectEqual(Args.invalid, parseArgs(&.{ "--theme", "sepia" }));
+    try std.testing.expectEqual(Args.invalid, parseArgs(&.{"--theme"}));
+}
+
+test "an explicit theme overrides the detected background" {
+    var dashboard: Dashboard = .{ .sampler = undefined };
+    try std.testing.expectEqual(&Theme.dark, dashboard.theme());
+    dashboard.dark_background = false;
+    try std.testing.expectEqual(&Theme.light, dashboard.theme());
+    dashboard.mode = .dark;
+    try std.testing.expectEqual(&Theme.dark, dashboard.theme());
+}
+
 test {
+    _ = Theme;
     _ = chart;
     _ = metrics;
     _ = table;

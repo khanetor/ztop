@@ -1,10 +1,8 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
+const Theme = @import("theme.zig");
 const Color = vaxis.Cell.Color;
 const Style = vaxis.Cell.Style;
-
-pub const blue: Color = .{ .index = 12 };
-pub const gray: Color = .{ .index = 7 };
 
 pub const Value = union(enum) {
     none,
@@ -104,7 +102,7 @@ pub const Table = struct {
         }
     }
 
-    pub fn draw(self: *Table, win: vaxis.Window, arena: std.mem.Allocator, highlight: bool, colors: []const Color) !void {
+    pub fn draw(self: *Table, win: vaxis.Window, arena: std.mem.Allocator, theme: *const Theme, highlight: bool, colors: []const Color) !void {
         const body: u16 = if (win.height >= 6) 2 else 1;
         self.visible = win.height -| body;
         self.top = win.y_off;
@@ -129,7 +127,7 @@ pub const Table = struct {
         const rows = self.rows[self.offset..][0..@min(self.visible, self.rows.len - self.offset)];
         if (highlight and rows.len > 0) {
             const row = win.child(.{ .y_off = @intCast(body + self.selected - self.offset), .width = win.width -| 1, .height = 1 });
-            row.fill(.{ .style = .{ .bg = blue } });
+            row.fill(.{ .style = .{ .bg = theme.highlight } });
         }
         var x: u16 = 0;
         for (self.columns[0..shown], 0..) |column, i| {
@@ -140,29 +138,29 @@ pub const Table = struct {
                 try std.fmt.allocPrint(arena, "{s}{s}", .{ column.title, arrow })
             else
                 try std.fmt.allocPrint(arena, "{s}({c}){s}", .{ column.title, column.key, arrow });
-            text(win, x, 0, width -| 1, title, .{ .fg = blue, .bold = true });
+            text(win, x, 0, width -| 1, title, .{ .fg = theme.header, .bold = true });
             for (rows, 0..) |row, r| {
                 const index = self.offset + r;
                 const style: Style = if (highlight and index == self.selected)
-                    .{ .fg = .{ .index = 0 }, .bg = blue }
+                    .{ .fg = theme.selected_text, .bg = theme.highlight }
                 else
-                    .{ .fg = if (index < colors.len) colors[index] else gray };
+                    .{ .fg = if (index < colors.len) colors[index] else theme.text };
                 text(win, x, @intCast(body + r), width -| 1, try row[i].format(arena), style);
             }
             x += width;
         }
-        self.scrollbar(win, body);
+        self.scrollbar(win, body, theme.text);
     }
 
-    fn scrollbar(self: *const Table, win: vaxis.Window, body: u16) void {
+    fn scrollbar(self: *const Table, win: vaxis.Window, body: u16, color: Color) void {
         if (self.rows.len <= self.visible or self.visible < 3) return;
         const track = self.visible - 2;
         const thumb = @max(1, track * self.visible / self.rows.len);
         const start = self.offset * (track - thumb) / (self.rows.len - self.visible);
         const x = win.width -| 1;
-        text(win, x, body, 1, "▲", .{ .fg = gray });
-        for (start..start + thumb) |i| text(win, x, @intCast(body + 1 + i), 1, "█", .{ .fg = gray });
-        text(win, x, win.height - 1, 1, "▼", .{ .fg = gray });
+        text(win, x, body, 1, "▲", .{ .fg = color });
+        for (start..start + thumb) |i| text(win, x, @intCast(body + 1 + i), 1, "█", .{ .fg = color });
+        text(win, x, win.height - 1, 1, "▼", .{ .fg = color });
     }
 };
 
