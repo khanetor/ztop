@@ -129,6 +129,10 @@ pub const Sampler = struct {
         const elapsed: i96 = if (self.previous_time) |before| before.durationTo(now).nanoseconds else 0;
         self.previous_time = now;
 
+        // On a Mac, this takes as long as everything else together.
+        var temps = self.io.async(readTemps, .{ self, arena, sample });
+        errdefer _ = temps.cancel(self.io) catch {};
+
         var ticks: [max_cpus]platform.Ticks = undefined;
         const counted: platform.Cores = if (self.parts.contains(.cpu) or self.parts.contains(.processes)) try system.cpus(self.io, &ticks) else .{};
         const cores = counted.measured;
@@ -174,7 +178,6 @@ pub const Sampler = struct {
         self.previous_disk_total = disk_total;
 
         if (self.parts.contains(.battery)) snapshot.battery = try system.battery(self.io);
-        if (self.parts.contains(.temperatures)) snapshot.temps = try self.readTemps(arena, sample);
         if (self.parts.contains(.disks)) snapshot.disks = try self.readDisks(arena, now);
         if (self.parts.contains(.processes)) snapshot.processes = self.readProcesses(arena, counted.total) catch |err| blk: {
             self.previous_processes.clearRetainingCapacity();
@@ -183,6 +186,7 @@ pub const Sampler = struct {
                 else => break :blk null,
             }
         };
+        snapshot.temps = try temps.await(self.io);
         return snapshot;
     }
 
@@ -218,7 +222,8 @@ pub const Sampler = struct {
         return .{ .none, .none };
     }
 
-    fn readTemps(self: *Sampler, arena: std.mem.Allocator, sample: *Sample) ![]Row {
+    fn readTemps(self: *Sampler, arena: std.mem.Allocator, sample: *Sample) platform.Error![]Row {
+        if (!self.parts.contains(.temperatures)) return &.{};
         const temps = try system.temps(arena, self.io);
         const rows = try arena.alloc(Row, temps.len);
         for (temps, rows) |temp, *row| {
