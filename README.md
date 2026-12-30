@@ -4,6 +4,18 @@ A [bottom](https://github.com/ClementTsang/bottom)-inspired system monitor for t
 
 It shows CPU use per core, memory, GPU, temperatures, disks, network, battery and processes, and Apple's Neural Engine on a Mac. Use a terminal of at least 64 columns by 20 rows for all panels.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/dashboard-dark.png">
+  <img src="screenshots/dashboard-light.png" alt="The ztop dashboard: graphs of CPU, memory, GPU, Neural Engine and network use, and lists of temperatures, disks and processes">
+</picture>
+
+Processes as a tree, searched for "zig" while it compiles:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/tree-dark.png">
+  <img src="screenshots/tree-light.png" alt="The process panel, showing zig under the programs that started it, with its CPU, memory and disk use">
+</picture>
+
 ## Install
 
 **macOS** (Apple silicon, macOS 13 or later)
