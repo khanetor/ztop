@@ -40,9 +40,21 @@ jobs:
       matrix:
         include:
           # A baseline CPU keeps the programs working on older machines than the one that builds them.
-          - { name: macos-arm64, os: macos-latest, target: aarch64-macos.13.0 }
-          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-linux-musl }
-          - { name: windows-x86_64, os: windows-latest, target: x86_64-windows-gnu }
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-macos.13.0
+            zellij: aarch64-apple-darwin.tar.gz
+            zellij_sha256: ee6bfae3c6f9e0ae20b37bdd81f1a195a8c568b7d2952bd8525d3f9e60946ed7
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-linux-musl
+            zellij: x86_64-unknown-linux-musl.tar.gz
+            zellij_sha256: d67bee93df7f870fabc1803c8520c250316f6821038ce44dbee007931c2f1c3f
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-windows-gnu
+            zellij: x86_64-pc-windows-msvc.zip
+            zellij_sha256: bc6abd0fd37b67ca01ce64837c428cf9034154c3bc52edb2969387a5f9d2baa1
     defaults:
       run:
         shell: bash
@@ -54,11 +66,20 @@ jobs:
       - run: zig fmt --check build.zig build.zig.zon src
       - run: zig build test --summary all -Dtarget=${{ matrix.target }} -Dcpu=baseline
       - run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dcpu=baseline
-      - name: Drive ztop in a terminal
-        if: runner.os != 'Windows'
+      - name: Install zellij
         run: |
-          if [ "$RUNNER_OS" = macOS ]; then brew install --quiet tmux; else sudo apt-get install -qy tmux; fi
-          ZTOP=zig-out/bin/ztop sh tests/tmux-smoke.sh
+          mkdir "$RUNNER_TEMP/zellij"
+          cd "$RUNNER_TEMP/zellij"
+          curl -fsSLo archive https://github.com/zellij-org/zellij/releases/download/v0.46.2/zellij-no-web-${{ matrix.zellij }}
+          echo "${{ matrix.zellij_sha256 }}  archive" > checksum
+          sha256sum -c checksum
+          if [ "$RUNNER_OS" = Windows ]; then 7z x archive; else tar -xzf archive; fi
+          echo "$RUNNER_TEMP/zellij" >> "$GITHUB_PATH"
+      - name: Drive ztop in a terminal
+        # zellij is still new on Windows. Make this required there once it has passed a few times.
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        timeout-minutes: 5
+        run: ZTOP=zig-out/bin/ztop sh tests/smoke.sh
       - name: Read a snapshot
         run: |
           zig-out/bin/ztop headless > snapshot.json

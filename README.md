@@ -67,7 +67,7 @@ Needs Zig 0.17.1, and on a Mac the Xcode Command Line Tools.
 zig build run                         # try it
 zig build -Doptimize=ReleaseSafe      # the program is in zig-out/bin
 zig build test
-sh tests/tmux-smoke.sh                # drives ztop in a real terminal, needs tmux
+sh tests/smoke.sh                     # drives ztop in a real terminal, needs zellij and Python
 ```
 
 GitHub Actions builds and tests every push to `main`, pull request and release on all three systems. To publish a release, set the version in `build.zig.zon`, commit, then push a tag with the same number:
