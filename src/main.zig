@@ -237,7 +237,7 @@ const disk_columns: []const table.Column = &.{
     .{ .title = "R/s", .key = 'r', .width = 11, .descending = true },
     .{ .title = "W/s", .key = 'w', .width = 11, .descending = true },
 };
-const Panel = enum { cpu, battery, memory, accelerators, temperatures, disks, network, processes };
+const Panel = enum { cpu, memory, accelerators, temperatures, disks, network, processes };
 const panels = std.enums.values(Panel);
 const Rect = struct {
     x: u16 = 0,
@@ -250,15 +250,13 @@ const Rect = struct {
     }
 };
 
-fn layout(w: u16, h: u16, battery: bool) [panels.len]Rect {
+fn layout(w: u16, h: u16) [panels.len]Rect {
     const top: u16 = @intCast(@max(6, h * @as(u32, 3) / 10));
     const middle = h - 2 * top;
     const left: u16 = @intCast(@as(u32, w) * 57 / 100);
     const half = w / 2;
-    const side: u16 = if (battery) std.math.clamp(w / 4, 20, 34) else 0;
     return .{
-        .{ .w = w - side, .h = top },
-        .{ .x = w - side, .w = side, .h = if (battery) top else 0 },
+        .{ .w = w, .h = top },
         .{ .y = top, .w = left / 2, .h = middle },
         .{ .x = left / 2, .y = top, .w = left - left / 2, .h = middle },
         .{ .x = left, .y = top, .w = w - left, .h = middle / 2 },
@@ -392,7 +390,6 @@ const Dashboard = struct {
         self.history.take(&self.recorded);
         self.history.push(snapshot.sample);
         self.history.end = snapshot.sample.time;
-        if (snapshot.battery == null and self.focus == .battery) self.focus = .processes;
         self.cpu_values[0] = .{ .{ .text = "All" }, .{ .text = "" } };
         self.cpu_values[1] = .{ .{ .text = "AVG" }, percentage(snapshot.sample.avg) };
         for (0..snapshot.core_count) |i| {
@@ -546,11 +543,9 @@ const Dashboard = struct {
             self.searching = true;
         } else if (key.matches(Key.tab, .{}) or key.matches(Key.tab, .{ .shift = true })) {
             const step: usize = if (key.mods.shift) panels.len - 1 else 1;
-            var next = (@backingInt(self.focus) + step) % panels.len;
-            if (panels[next] == .battery and !self.hasBattery()) next = (next + step) % panels.len;
-            self.select(panels[next]);
+            self.select(panels[(@backingInt(self.focus) + step) % panels.len]);
         } else if (panelDirection(key)) |direction| {
-            if (neighbor(layout(@max(64, self.size[0]), @max(20, self.size[1]), self.hasBattery()), self.focus, direction)) |panel| self.select(panel);
+            if (neighbor(layout(@max(64, self.size[0]), @max(20, self.size[1])), self.focus, direction)) |panel| self.select(panel);
         } else if (key.matches('e', .{})) {
             self.expanded = !self.expanded;
         } else if (key.matches(Key.escape, .{})) {
@@ -611,15 +606,11 @@ const Dashboard = struct {
         return true;
     }
 
-    fn hasBattery(self: *const Dashboard) bool {
-        return if (self.snapshot) |snapshot| snapshot.battery != null else false;
-    }
-
     fn graphHasFocus(self: *Dashboard) bool {
         return switch (self.focus) {
             .cpu, .memory, .accelerators, .network => true,
             .disks, .temperatures => self.tab(self.focus).?.* == .graph,
-            .battery, .processes => false,
+            .processes => false,
         };
     }
 
@@ -709,7 +700,7 @@ const Dashboard = struct {
             self.rects[@backingInt(self.focus)] = .{ .w = win.width, .h = win.height };
             try self.drawPanel(win, arena, snapshot, self.focus);
         } else if (win.width >= 64 and win.height >= 20) {
-            self.rects = layout(win.width, win.height, snapshot.battery != null);
+            self.rects = layout(win.width, win.height);
             for (panels) |panel| try self.drawPanel(win, arena, snapshot, panel);
         } else {
             const cpu = try label(arena, "CPU", snapshot.sample.avg);
@@ -780,7 +771,6 @@ const Dashboard = struct {
         const win = outer.child(.{ .border = .{ .where = .all, .glyphs = .single_square, .style = .{ .fg = color } } });
         const title = switch (panel) {
             .cpu => if (snapshot.load) |load| try std.fmt.allocPrint(arena, "CPU ─ {d:.2} {d:.2} {d:.2}", .{ load[0], load[1], load[2] }) else "CPU",
-            .battery => "Battery",
             .memory => "Memory",
             .accelerators => if (platform.has_neural_engine) "GPU / Neural Engine" else "GPU",
             .temperatures => "Temperatures",
@@ -791,14 +781,17 @@ const Dashboard = struct {
         borderLabel(outer, 1, title, color);
         const title_end = 3 + outer.gwidth(title);
         if (self.tab(panel)) |active| self.drawTabs(outer, title_end, panel, active.*, color);
-        if (self.expanded and outer.width > 60) borderLabel(outer, outer.width - 19, "Esc to go back", color);
+        var right = outer.width - 2;
+        if (self.expanded and outer.width > 60) rightLabel(outer, title_end, &right, "Esc to go back", color);
         if ((self.frozen or self.stale) and (self.expanded or panel == .cpu)) {
-            const right: u16 = if (self.expanded and outer.width > 60) 38 else 20;
-            if (outer.width > title_end + right) borderLabel(outer, outer.width - right, if (self.frozen) "Frozen (f)" else "Out of memory", palette.swap);
+            rightLabel(outer, title_end, &right, if (self.frozen) "Frozen (f)" else "Out of memory", palette.swap);
         }
+        if (panel == .cpu) if (snapshot.battery) |battery| {
+            const charge: Color = .{ .index = if (battery.percent < 15) 1 else if (battery.percent < 40) 3 else 2 };
+            rightLabel(outer, title_end, &right, try batteryLabel(arena, battery, right -| title_end -| 3), charge);
+        };
         switch (panel) {
             .cpu => try self.drawCpu(win, arena, snapshot, focused),
-            .battery => try self.drawBattery(win, arena, snapshot.battery orelse return),
             .memory => {
                 const ram = if (snapshot.ram != null and win.width >= 27)
                     try std.fmt.allocPrint(arena, "RAM: {d:.0}%  {Bi:.1}/{Bi:.1}", .{ snapshot.sample.ram orelse 0, snapshot.ram.?.used, snapshot.ram.?.total })
@@ -905,33 +898,6 @@ const Dashboard = struct {
         edges[2] = @as(i32, outer.x_off) + at;
     }
 
-    fn drawBattery(self: *const Dashboard, win: vaxis.Window, arena: std.mem.Allocator, battery: metrics.Battery) !void {
-        const palette = self.theme();
-        const percent = std.math.clamp(battery.percent, 0, 100);
-        const color: Color = .{ .index = if (percent < 15) 1 else if (percent < 40) 3 else 2 };
-        const number = try std.fmt.allocPrint(arena, "{d:.0}%", .{percent});
-        const width = win.width -| 6;
-        const filled: u16 = @intFromFloat(@round(@as(f64, @floatFromInt(width)) * percent / 100));
-        for (0..width) |x| table.text(win, @intCast(x), 0, 1, if (x < filled) "█" else "░", .{ .fg = color });
-        table.text(win, width + 1, 0, 5, number, .{ .fg = color, .bold = true });
-
-        var lines: std.ArrayList([]const u8) = .empty;
-        const state = switch (battery.state) {
-            .charging => "Charging",
-            .discharging => "On battery",
-            .full => "Full",
-            .idle => "Plugged in",
-            .unknown => "Unknown state",
-        };
-        const watts = if (battery.state == .charging or battery.state == .discharging) battery.watts orelse 0 else 0;
-        try lines.append(arena, if (watts >= 0.05) try std.fmt.allocPrint(arena, "{s} {d:.1}W", .{ state, watts }) else state);
-        if (battery.seconds) |seconds| try lines.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{
-            try table.formatSeconds(arena, seconds), if (battery.state == .charging) "to full" else "left",
-        }));
-        if (battery.health) |health| try lines.append(arena, try std.fmt.allocPrint(arena, "Health {d:.0}%", .{health}));
-        for (lines.items, 1..) |line, y| table.text(win, 0, @intCast(y), win.width, line, .{ .fg = palette.text });
-    }
-
     fn drawGraph(self: *const Dashboard, win: vaxis.Window, arena: std.mem.Allocator, panel: Panel, series: []const chart.Series, max: f64, top: []const u8, legends: []const []const u8) !void {
         // The temperature graph writes its own legend.
         const legend_rows: u16 = @intCast(if (panel == .temperatures) 1 else legends.len);
@@ -997,6 +963,39 @@ fn borderLabel(win: vaxis.Window, x: u16, title: []const u8, color: Color) void 
     win.writeCell(x + text_width + 1, 0, .{ .char = .{ .grapheme = " ", .width = 1 } });
 }
 
+/// Puts a label at the end of the top border, before the ones that are already there. Leaves it out when it doesn't fit.
+fn rightLabel(win: vaxis.Window, title_end: u16, right: *u16, title: []const u8, color: Color) void {
+    const width = win.gwidth(title) + 2;
+    if (title_end + 1 + width > right.*) return;
+    right.* -= width;
+    borderLabel(win, right.*, title, color);
+    right.* -= 1;
+}
+
+/// As much about the battery as fits, with the most important first.
+fn batteryLabel(arena: std.mem.Allocator, battery: metrics.Battery, width: usize) ![]const u8 {
+    const moving = battery.state == .charging or battery.state == .discharging;
+    const parts = [_][]const u8{
+        try std.fmt.allocPrint(arena, "Battery {d:.0}%", .{std.math.clamp(battery.percent, 0, 100)}),
+        switch (battery.state) {
+            .charging => ", charging",
+            .discharging => "",
+            .full => ", full",
+            .idle => ", plugged in",
+            .unknown => "",
+        },
+        if (battery.seconds) |seconds| try std.fmt.allocPrint(arena, ", {s} {s}", .{ try table.formatSeconds(arena, seconds), if (battery.state == .charging) "to full" else "left" }) else "",
+        if (moving and (battery.watts orelse 0) >= 0.05) try std.fmt.allocPrint(arena, ", {d:.1}W", .{battery.watts.?}) else "",
+        if (battery.health) |health| try std.fmt.allocPrint(arena, ", health {d:.0}%", .{health}) else "",
+    };
+    var label_text: []const u8 = "";
+    for (parts) |part| {
+        if (label_text.len + part.len > width) break;
+        label_text = try std.mem.concat(arena, u8, &.{ label_text, part });
+    }
+    return label_text;
+}
+
 fn percentage(value: ?f64) Value {
     return if (value) |p| .{ .percent = p } else .none;
 }
@@ -1026,28 +1025,40 @@ fn netLabel(arena: std.mem.Allocator, name: []const u8, rate: ?f64, total: ?u64)
 }
 
 test "every dashboard cell belongs to one panel at minimum size" {
-    for ([_]bool{ false, true }) |battery| {
-        const rects = layout(64, 20, battery);
-        for (0..20) |y| for (0..64) |x| {
-            var count: usize = 0;
-            for (rects) |r| count += @intFromBool(r.contains(@intCast(x), @intCast(y)));
-            try std.testing.expectEqual(1, count);
-        };
-    }
+    const rects = layout(64, 20);
+    for (0..20) |y| for (0..64) |x| {
+        var count: usize = 0;
+        for (rects) |r| count += @intFromBool(r.contains(@intCast(x), @intCast(y)));
+        try std.testing.expectEqual(1, count);
+    };
 }
 
 test "direction keys reach every panel" {
-    const rects = layout(120, 40, true);
-    try std.testing.expectEqual(.battery, neighbor(rects, .cpu, .right).?);
-    try std.testing.expectEqual(.temperatures, neighbor(rects, .battery, .down).?);
+    const rects = layout(120, 40);
+    try std.testing.expectEqual(.temperatures, neighbor(rects, .cpu, .down).?);
+    try std.testing.expectEqual(.accelerators, neighbor(rects, .memory, .right).?);
+    try std.testing.expectEqual(.temperatures, neighbor(rects, .accelerators, .right).?);
     try std.testing.expectEqual(.disks, neighbor(rects, .temperatures, .down).?);
     try std.testing.expectEqual(.processes, neighbor(rects, .disks, .down).?);
     try std.testing.expectEqual(.network, neighbor(rects, .processes, .left).?);
     try std.testing.expectEqual(.memory, neighbor(rects, .network, .up).?);
-    try std.testing.expectEqual(.accelerators, neighbor(rects, .memory, .right).?);
-    try std.testing.expectEqual(null, neighbor(rects, .memory, .left));
     try std.testing.expectEqual(.cpu, neighbor(rects, .memory, .up).?);
-    try std.testing.expectEqual(null, neighbor(layout(120, 40, false), .cpu, .right));
+    try std.testing.expectEqual(null, neighbor(rects, .memory, .left));
+    try std.testing.expectEqual(null, neighbor(rects, .cpu, .right));
+}
+
+test "the battery shows as much as fits" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const charging: metrics.Battery = .{ .percent = 28, .watts = 24, .health = 98, .seconds = 12960, .state = .charging };
+    for ([_]usize{ 100, 48, 40, 12, 5 }, [_][]const u8{
+        "Battery 28%, charging, 3h 36m to full, 24.0W, health 98%",
+        "Battery 28%, charging, 3h 36m to full, 24.0W",
+        "Battery 28%, charging, 3h 36m to full",
+        "Battery 28%",
+        "",
+    }) |width, expected| try std.testing.expectEqualStrings(expected, try batteryLabel(arena.allocator(), charging, width));
+    try std.testing.expectEqualStrings("Battery 100%, full", try batteryLabel(arena.allocator(), .{ .percent = 100, .watts = 0, .state = .full }, 100));
 }
 
 test "arguments" {

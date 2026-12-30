@@ -122,7 +122,7 @@ No system needs `sudo`. Values that aren't available show as `N/A`.
 | GPU | Yes | AMD only | No |
 | Neural Engine | Yes | – | – |
 | Temperatures | Yes | Yes | No |
-| Battery | Yes | Yes | Yes, without health |
+| Battery, on the border of the CPU panel | Yes | Yes | Yes, without health |
 | Load average | Yes | Yes | No |
 | Threads and disk use of other users' processes | No | Threads only | Yes, with permission |
 
