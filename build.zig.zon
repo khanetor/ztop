@@ -1,6 +1,6 @@
 .{
     .name = .ztop,
-    .version = "0.2.1",
+    .version = "0.2.2",
     .fingerprint = 0xc45e593c4619f572,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
