@@ -73,7 +73,7 @@ sh tests/smoke.sh                     # drives ztop in a real terminal, needs ze
 GitHub Actions builds and tests every push to `main`, pull request and release on all three systems. To publish a release, set the version in `build.zig.zon`, commit, then push a tag with the same number:
 
 ```sh
-git tag -m 'ztop 0.2.3' v0.2.3
+git tag -m 'ztop 0.2.4' v0.2.4
 git push --follow-tags
 ```
 
@@ -101,17 +101,26 @@ Colors follow the background of the terminal. Force them with `ztop --theme dark
 
 ## Speed
 
-ztop compared with bottom 0.16.1. Lower is better.
+ztop 0.2.3 compared with bottom 0.16.1. Lower is better.
 
 | | ztop | bottom |
 |---|---|---|
-| Reaction to a key | 0.6 ms | 1.1 ms |
-| CPU when idle, share of one core | 10.7% | 16.2% |
-| CPU while holding a key, share of one core | 10.7% | 19.4% |
-| Start until real numbers show | 0.23 s | 0.55 s |
-| Memory footprint | 11.0 MB | 15.8 MB |
+| Reaction to a key | 0.8 ms | 1.5 ms |
+| CPU when idle, share of one core | 9.3% | 15.7% |
+| CPU while holding a key, share of one core | 11.0% | 19.2% |
+| Start until real numbers show | 0.15 s | 0.52 s |
+| Memory footprint | 10.8 MB | 13.6 MB |
 
-Medians of 8 runs each in random order, in December 2026 on an M4 Pro with macOS 27.3. Both used their default settings in a 160×48 terminal and updated every second. CPU includes the helper programs that each one starts. The two don't do identical work: ztop also reads the Neural Engine, the battery and full commands. macOS checks a new program the first time it runs, so the first start takes longer.
+Measured in December 2026 on this machine:
+
+| | |
+|---|---|
+| Model | MacBook Pro (Mac16,7), on mains power |
+| Chip | Apple M4 Pro, 14 CPU cores (10 performance, 4 efficiency), 20 GPU cores |
+| Memory | 48 GB |
+| System | macOS 27.3.1, with about 950 processes running |
+
+The numbers are medians of 8 runs each in random order. Both programs used their default settings in a 160×48 terminal and updated every second. CPU includes the helper programs that each one starts. The two don't do identical work: ztop also reads the Neural Engine, the battery and full commands. macOS checks a new program the first time it runs, so the first start takes longer.
 
 ## What each system reports
 
