@@ -65,6 +65,9 @@ pub fn main(init: std.process.Init) !void {
     defer frame.deinit();
 
     var loop: Loop = .init(init.io, &tty, &vx);
+    // Comes before the loop reads the size, because a new window can still change its size a moment later.
+    try loop.installResizeHandler();
+    defer loop.uninstallResizeHandler();
     try loop.start();
     defer loop.stop();
     var collector = try init.io.concurrent(collect, .{ &sampler, &loop });
@@ -77,8 +80,6 @@ pub fn main(init: std.process.Init) !void {
     try vx.setBracketedPaste(writer, true);
     try vx.subscribeToColorSchemeUpdates(writer);
     try vx.queryColor(writer, .bg);
-    if (!vx.state.in_band_resize) try loop.installResizeHandler();
-    defer loop.uninstallResizeHandler();
     vx.caps.sgr_pixels = false;
     try vx.setMouseMode(writer, true);
 
